@@ -2200,8 +2200,11 @@ public final class Demuxer: @unchecked Sendable {
                 .replacingOccurrences(of: "\0", with: "")
         }
 
+        let containerStreamID = stream.pointee.id > 0 ? Int(stream.pointee.id) : nil
+
         return TrackInfo(
             id: index,
+            streamID: containerStreamID,
             name: name,
             codec: codecName,
             language: language,
