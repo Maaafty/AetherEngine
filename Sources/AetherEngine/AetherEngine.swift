@@ -723,6 +723,9 @@ public final class AetherEngine: ObservableObject {
     /// route eligibility, not the panel's output or a guarantee that a reload will be accepted.
     public internal(set) var sourceDolbyVisionBaseLayerPresentable: Bool = false
 
+    /// 片源视频流的色彩传递特性（PQ / HLG / 未指定），供自定义源原地切换动态范围时按同一规则重算输出格式。
+    var sourceVideoColorTransfer: AVColorTransferCharacteristic = AVCOL_TRC_UNSPECIFIED
+
     /// Nominal source frame rate (fps) from the container's `avg_frame_rate` (falling back to `r_frame_rate`),
     /// or nil when the source has no video or libavformat couldn't derive one. Companion to `sourceVideoFormat`
     /// for Stats-for-Nerds. `LiveTelemetry.observedFps` measures the live rate but is nil on the native AVPlayer
@@ -2807,7 +2810,7 @@ public final class AetherEngine: ObservableObject {
 
     /// In-flight probe demuxer. Registered before the detached open so stopInternal can markClosed() it:
     /// without this, player dismissal/channel zapping left the probe reconnecting through subsequent sessions.
-    private var inFlightProbeDemuxer: Demuxer?
+    var inFlightProbeDemuxer: Demuxer?
 
     /// One entry per native mov_text track in muxer-declaration order (#55). Built at load from the merged
     /// subtitleTracks (probed non-bitmap streams + load-declared external tracks, #88). sourceStreamIndex is
@@ -4128,6 +4131,41 @@ public final class AetherEngine: ObservableObject {
     /// window as `positionUnderReconstruction` and for the same reason. Read only through
     /// `sessionRebuildResumesPlaying`. See `rebuildResumesPlaying`.
     var transportIntentUnderReconstruction: Bool?
+
+    /// 供 `reloadAtCurrentPosition(applying:)` 传递给 `reloadAtCurrentPosition()` 的一次性上下文。
+    final class OptionCorrectionReloadRequest {
+        let refreshesDisplayFormat: Bool
+        let preservesSessionOnProbeFailure: Bool
+        /// 本次重载自己调用 `stopInternal` 拆掉旧管线后对应的世代号；未拆旧管线时为 `nil`。
+        var ownedTeardownGeneration: UInt64?
+
+        init(refreshesDisplayFormat: Bool, preservesSessionOnProbeFailure: Bool) {
+            self.refreshesDisplayFormat = refreshesDisplayFormat
+            self.preservesSessionOnProbeFailure = preservesSessionOnProbeFailure
+        }
+    }
+    var pendingOptionCorrectionReload: OptionCorrectionReloadRequest?
+
+    /// 保持会话的原地重载期间，用户最新下达的主/副字幕选择或关闭意图。
+    var primarySubtitleIntentDuringRebuild: RebuildSubtitleIntent?
+    var secondarySubtitleIntentDuringRebuild: RebuildSubtitleIntent?
+    /// 引擎正在收尾回放字幕状态时为 `true`，避免内部恢复调用把意图覆盖写回。
+    var isApplyingRebuildSubtitleRestore = false
+
+    func recordPrimarySubtitleIntentDuringRebuild(_ intent: RebuildSubtitleIntent) {
+        guard sessionPreservingReloadInFlight, !isApplyingRebuildSubtitleRestore else { return }
+        primarySubtitleIntentDuringRebuild = intent
+    }
+
+    func recordSecondarySubtitleIntentDuringRebuild(_ intent: RebuildSubtitleIntent) {
+        guard sessionPreservingReloadInFlight, !isApplyingRebuildSubtitleRestore else { return }
+        secondarySubtitleIntentDuringRebuild = intent
+    }
+
+    func clearSubtitleIntentsDuringRebuild() {
+        primarySubtitleIntentDuringRebuild = nil
+        secondarySubtitleIntentDuringRebuild = nil
+    }
     private(set) var audioSelectionTask: Task<Void, Never>?
     /// AE#711 follow-up: the picture held over an in-place item swap. See `holdPictureAcrossItemSwap`.
     var heldPictureRelease: AnyCancellable?
@@ -4145,6 +4183,34 @@ public final class AetherEngine: ObservableObject {
     var heldPictureLastRoute: String?
     private var pendingAudioSelection: Int?
     private var audioSelectionEpoch = UUID()
+    /// 单次 `reloadAtCurrentPosition()` 调用的生命周期归属令牌，用于精确区分当前会话的活跃重载与已被新集取代的过时重载。
+    final class ActiveSessionReloadToken {
+        let startGeneration: UInt64
+        weak var correctionContext: OptionCorrectionReloadRequest?
+        var ownedTeardownGeneration: UInt64?
+
+        init(startGeneration: UInt64, correctionContext: OptionCorrectionReloadRequest?) {
+            self.startGeneration = startGeneration
+            self.correctionContext = correctionContext
+        }
+
+        func matches(currentGeneration: UInt64) -> Bool {
+            currentGeneration == (correctionContext?.ownedTeardownGeneration ?? ownedTeardownGeneration ?? startGeneration)
+        }
+    }
+
+    var activeSessionReloadTokens: [ActiveSessionReloadToken] = []
+    /// 当前活跃会话是否存在仍在进行的 `reloadAtCurrentPosition()`（自动忽略已被新集 `load()` 或 `stop()` 取代的旧重载）。
+    var hasActiveSessionReloadForCurrentGeneration: Bool {
+        activeSessionReloadTokens.contains { $0.matches(currentGeneration: loadGeneration) }
+    }
+    /// 在 `reloadAtCurrentPosition()` 进行期间用户最新下达的音轨选择，待拆管线前合并或重载收尾时自动补切。
+    var deferredAudioSelectionDuringReload: Int?
+
+    /// 是否存在正在执行或等待补切的音轨切换任务。
+    public var isAudioTrackSwitching: Bool {
+        audioSelectionTask != nil || deferredAudioSelectionDuringReload != nil
+    }
 
     private func cancelPendingAudioSelection() {
         audioSelectionEpoch = UUID()
@@ -4571,6 +4637,36 @@ public final class AetherEngine: ObservableObject {
         audioSourceStreamIndex: Int32? = nil,
         discTitleID: Int? = nil
     ) async throws -> SourceProbe? {
+        try await loadInternal(
+            source: source,
+            startPosition: startPosition,
+            options: options,
+            audioSourceStreamIndex: audioSourceStreamIndex,
+            discTitleID: discTitleID,
+            preopenedProbe: nil
+        )
+    }
+
+    /// 内部加载入口，支持接收在拆旧管线之前已探测完成的 `Demuxer`，避免重复建连与二次探测。
+    @discardableResult
+    func loadInternal(
+        source: MediaSource,
+        startPosition: Double? = nil,
+        options: LoadOptions = .init(),
+        audioSourceStreamIndex: Int32? = nil,
+        discTitleID: Int? = nil,
+        preopenedProbe: Demuxer? = nil,
+        correctionContext: OptionCorrectionReloadRequest? = nil,
+        reloadToken: ActiveSessionReloadToken? = nil,
+        preservesDeferredAudioSelection: Bool = false
+    ) async throws -> SourceProbe? {
+        var preopenedProbeToAdopt = preopenedProbe
+        defer {
+            if let unusedProbe = preopenedProbeToAdopt {
+                unusedProbe.markClosed()
+                BlockingWork.detached { unusedProbe.close() }
+            }
+        }
         // Sodalite#173: a task cancelled before the load began has nothing to end; the running session stays.
         // A reroute's #361 continuation armed for this load is withdrawn with it.
         if Task.isCancelled {
@@ -4579,13 +4675,18 @@ public final class AetherEngine: ObservableObject {
         }
         let attempt = LoadAttempt()
         defer { if let gen = attempt.generation { waitingLoadGenerations.remove(gen) } }
+        let handoffProbe = preopenedProbeToAdopt
+        preopenedProbeToAdopt = nil
         do {
             let probe = try await withTaskCancellationHandler {
                 try await SourceNetworkDiagnostics.$context.withValue(options.sourceDiagnosticsContext) {
                     try await loadSession(
                         source: source, startPosition: startPosition, options: options,
                         audioSourceStreamIndex: audioSourceStreamIndex, discTitleID: discTitleID,
-                        attempt: attempt)
+                        attempt: attempt, preopenedProbe: handoffProbe,
+                        correctionContext: correctionContext,
+                        reloadToken: reloadToken,
+                        preservesDeferredAudioSelection: preservesDeferredAudioSelection)
                 }
             } onCancel: {
                 Task { @MainActor [weak self] in self?.abandonCancelledLoad(attempt) }
@@ -4686,8 +4787,22 @@ public final class AetherEngine: ObservableObject {
         options: LoadOptions,
         audioSourceStreamIndex: Int32?,
         discTitleID: Int?,
-        attempt: LoadAttempt
+        attempt: LoadAttempt,
+        preopenedProbe: Demuxer? = nil,
+        correctionContext: OptionCorrectionReloadRequest? = nil,
+        reloadToken: ActiveSessionReloadToken? = nil,
+        preservesDeferredAudioSelection: Bool = false
     ) async throws -> SourceProbe? {
+        var pendingPreopenedProbe = preopenedProbe
+        defer {
+            if let unusedProbe = pendingPreopenedProbe {
+                unusedProbe.markClosed()
+                BlockingWork.detached { unusedProbe.close() }
+            }
+        }
+        if !preservesDeferredAudioSelection {
+            clearSubtitleIntentsDuringRebuild()
+        }
         var source = source
         var startPosition = startPosition
         var options = options
@@ -4740,6 +4855,9 @@ public final class AetherEngine: ObservableObject {
         // has already unloaded the item, so there is nothing left to hand over in place.
         let handOverInPlace = consumeInPlaceItemHandoverRequest(priorBackendWasNative: priorBackendWasNative)
         cancelPendingAudioSelection()
+        if !preservesDeferredAudioSelection {
+            deferredAudioSelectionDuringReload = nil
+        }
         releaseHeldPicture(reason: "new load")
         pendingInPlaceItemHandover = handOverInPlace
         // #128 follow-up: preserve the previous session's display criteria across the load seam. Nil-ing it
@@ -4764,6 +4882,8 @@ public final class AetherEngine: ObservableObject {
         DiscReader.clearCache()
         // Capture generation; every suspension point re-checks for supersession.
         let gen = loadGeneration
+        correctionContext?.ownedTeardownGeneration = gen
+        reloadToken?.ownedTeardownGeneration = gen
         attempt.generation = gen
         waitingLoadGenerations.insert(gen)
         // Audit LIF-101: an owed background decision is settled from here, not from a waypoint.
@@ -4893,6 +5013,7 @@ public final class AetherEngine: ObservableObject {
         videoFormat = .sdr
         sourceDVBLCompatID = nil
         sourceDolbyVisionBaseLayerPresentable = false
+        sourceVideoColorTransfer = AVCOL_TRC_UNSPECIFIED
         sourceVideoFormat = .sdr
         sourceDVProfile = nil
         dolbyVisionConversion = nil
@@ -4985,6 +5106,7 @@ public final class AetherEngine: ObservableObject {
         var effectiveFormat: VideoFormat = .sdr
         var detectedDVProfileNum: Int? = nil
         var detectedDVBLCompatIDNum: Int? = nil
+        var detectedVideoColorTransfer: AVColorTransferCharacteristic = AVCOL_TRC_UNSPECIFIED
         var detectedRate: Double? = nil
         var detectedVideoBitrate: Int64 = 0
         var detectedVideoStreamFormat: VideoStreamFormat? = nil
@@ -5044,7 +5166,9 @@ public final class AetherEngine: ObservableObject {
                 discTitleID: discTitleID
             )
         }
-        let probe = Demuxer()
+        let reusedPreopenedProbe = pendingPreopenedProbe != nil
+        let probe = pendingPreopenedProbe ?? Demuxer()
+        pendingPreopenedProbe = nil
         // Register so stopInternal can markClosed(): avformat_open_input/find_stream_info can block for the
         // full AVIOReader reconnect budget (device repro: a 500-looping channel kept reconnecting across three
         // subsequent sessions until the budget ran out).
@@ -5063,32 +5187,34 @@ public final class AetherEngine: ObservableObject {
         var probeOpened = false
         var probeFailure: Error?
         do {
-            // Detach avformat_open_input + find_stream_info off @MainActor (~6 s on a slow CDN).
-            // AetherEngine#10: a @MainActor async body without a suspension point blocks the main thread
-            // despite the async signature; a detached task's value introduces a real background hop,
-            // and BlockingWork keeps that hop off the cooperative pool while the open blocks.
-            try await BlockingWork.detached(priority: .userInitiated) { [probe, source, options, requestHeaders = sessionRequestHeaders] in
-                // Caller-bounded find_stream_info budget (#68); nil keeps the .playback default. This probe
-                // demuxer is reused as the session demuxer, so the cap lands on the open that actually pays it.
-                let probeProfile = DemuxerOpenProfile.playback.withProbeBudget(
-                    probesize: options.probesize, maxAnalyzeDuration: options.maxAnalyzeDuration)
-                    .withSequentialOrigin(options.sequentialOrigin,
-                                          declaredDuration: options.declaredDurationSeconds)
-                    .withHeldSourceConnection(options.heldSourceConnection)
-                    .skippingAttachments(options.skipsContainerAttachments)
-                    .withSourceOpenPolicy(options.sourceOpenPolicy)
-                    .withDiagnosticContext(options.sourceDiagnosticsContext)
-                    .withRequestHeaders(requestHeaders)
-                switch source {
-                case .url(let u):
-                    // isLive configures the AVIOReader for endless-feed mode; must be set at open time because
-                    // the probe demuxer is reused as the session demuxer (avformat_open_input runs only once).
-                    try probe.open(url: u, extraHeaders: options.httpHeaders, profile: probeProfile, isLive: options.isLive, selectTitleID: discTitleID)
-                case .custom(let reader, let formatHint):
-                    // isLive suppresses SEEK_END duration estimate on forward-only live readers; same open-time requirement.
-                    try probe.open(reader: reader, formatHint: formatHint, profile: probeProfile, isLive: options.isLive, selectTitleID: discTitleID)
-                }
-            }.value
+            if !reusedPreopenedProbe {
+                // Detach avformat_open_input + find_stream_info off @MainActor (~6 s on a slow CDN).
+                // AetherEngine#10: a @MainActor async body without a suspension point blocks the main thread
+                // despite the async signature; a detached task's value introduces a real background hop,
+                // and BlockingWork keeps that hop off the cooperative pool while the open blocks.
+                try await BlockingWork.detached(priority: .userInitiated) { [probe, source, options, requestHeaders = sessionRequestHeaders] in
+                    // Caller-bounded find_stream_info budget (#68); nil keeps the .playback default. This probe
+                    // demuxer is reused as the session demuxer, so the cap lands on the open that actually pays it.
+                    let probeProfile = DemuxerOpenProfile.playback.withProbeBudget(
+                        probesize: options.probesize, maxAnalyzeDuration: options.maxAnalyzeDuration)
+                        .withSequentialOrigin(options.sequentialOrigin,
+                                              declaredDuration: options.declaredDurationSeconds)
+                        .withHeldSourceConnection(options.heldSourceConnection)
+                        .skippingAttachments(options.skipsContainerAttachments)
+                        .withSourceOpenPolicy(options.sourceOpenPolicy)
+                        .withDiagnosticContext(options.sourceDiagnosticsContext)
+                        .withRequestHeaders(requestHeaders)
+                    switch source {
+                    case .url(let u):
+                        // isLive configures the AVIOReader for endless-feed mode; must be set at open time because
+                        // the probe demuxer is reused as the session demuxer (avformat_open_input runs only once).
+                        try probe.open(url: u, extraHeaders: options.httpHeaders, profile: probeProfile, isLive: options.isLive, selectTitleID: discTitleID)
+                    case .custom(let reader, let formatHint):
+                        // isLive suppresses SEEK_END duration estimate on forward-only live readers; same open-time requirement.
+                        try probe.open(reader: reader, formatHint: formatHint, profile: probeProfile, isLive: options.isLive, selectTitleID: discTitleID)
+                    }
+                }.value
+            }
             probeOpened = true
             let videoIdx = probe.videoStreamIndex
             if videoIdx >= 0, let stream = probe.stream(at: videoIdx) {
@@ -5097,6 +5223,7 @@ public final class AetherEngine: ObservableObject {
                 detectedDVProfileNum = detectedDVConfig?.profile
                 detectedDVBLCompatIDNum = detectedDVConfig?.blCompatID
                 detectedCodecID = stream.pointee.codecpar.pointee.codec_id
+                detectedVideoColorTransfer = stream.pointee.codecpar.pointee.color_trc
                 // `.baseLayerOnly`: the clamp reads a table with Dolby Vision left unclaimed, so the
                 // source resolves to the HDR10 / HLG its base layer is, the criteria ask for hvc1, and
                 // the served route (same predicate, `CodecRoutePolicy`) agrees. A source with no base
@@ -5325,6 +5452,7 @@ public final class AetherEngine: ObservableObject {
         // The capability pair is assigned before its publishing peers so their sinks read it current.
         sourceDVBLCompatID = detectedDVBLCompatIDNum
         sourceDolbyVisionBaseLayerPresentable = detectedDVBaseLayerPresentable
+        sourceVideoColorTransfer = detectedVideoColorTransfer
         sourceVideoFormat = detectedFormat
         sourceDVProfile = detectedDVProfileNum
         sourceDolbyVisionRPUProfile = detectedDVRPUProfile
@@ -6504,6 +6632,20 @@ public final class AetherEngine: ObservableObject {
     /// Tear down and reload from the current position. Call after background return; tvOS invalidates
     /// AVIO connections and VT sessions on suspension.
     public func reloadAtCurrentPosition() async throws {
+        let correction = pendingOptionCorrectionReload
+        pendingOptionCorrectionReload = nil
+        let reloadToken = ActiveSessionReloadToken(
+            startGeneration: loadGeneration,
+            correctionContext: correction
+        )
+        activeSessionReloadTokens.append(reloadToken)
+        defer {
+            activeSessionReloadTokens.removeAll { $0 === reloadToken }
+            if reloadToken.matches(currentGeneration: loadGeneration),
+               !hasActiveSessionReloadForCurrentGeneration {
+                flushDeferredAudioSelectionAfterReload()
+            }
+        }
         // AE#560: a reload re-opens the source, which can come back with different codecs or a
         // different program, so the recording ends as a source reset rather than as a session end.
         // stopInternal's own call further down is then a no-op.
@@ -6512,6 +6654,8 @@ public final class AetherEngine: ObservableObject {
         // that path the live state every snapshot below reads is wiped long before this call. When
         // nothing was parked this is exactly the pre-#357 live read.
         let resumesTornDownSession = backgroundTeardownSelection != nil
+        let preservesSessionOnOpenFailure = !resumesTornDownSession
+            && (correction?.preservesSessionOnProbeFailure ?? false)
         let selection = consumeReloadSelection()
         // AE#464 round 2: come back in the transport state the session is IN, not the one its first
         // mount was given. Written before the branch because only the URL branch below carries a
@@ -6539,46 +6683,107 @@ public final class AetherEngine: ObservableObject {
                 )
                 throw AetherEngineError.sessionNotReloadable(refusal)
             }
-            // Sodalite#173: the rebuild's own teardown moves the generation by one; anything further is a
-            // stop() or load() that superseded it, which a returned nil does not say.
-            let reloadGeneration = loadGeneration &+ 1
             // Audit LIF-102: the value written above, or the mount flag after a background teardown.
-            let failure = await reloadWithAudioOverride(
+            let outcome = await reloadWithAudioOverrideOutcome(
                 url: placeholderURL,
                 audioStreamIndex: selection.audioTrackIndex.map { Int32($0) },
                 expectedGeneration: loadGeneration,
                 discTitleIDOverride: selection.discTitleID,
                 resumePlaying: loadedOptions.autoplay,
-                restoredDeinterlaceWarmupDecision: selection.requiresDeinterlaceWarmup
+                restoredDeinterlaceWarmupDecision: selection.requiresDeinterlaceWarmup,
+                refreshesDisplayFormat: correction?.refreshesDisplayFormat ?? false,
+                preservesSessionOnOpenFailure: preservesSessionOnOpenFailure,
+                correctionContext: correction,
+                reloadToken: reloadToken,
+                parkedSubtitleCarryover: resumesTornDownSession ? selection.subtitles : nil
             )
-            // AE#460 follow-up: a rebuild that died leaves the session in `.error`, and this branch
-            // used to return as if it had come back, so `reloadAtCurrentPosition(applying:)`
-            // reported a correction it had not made. The URL branch below has always thrown what
-            // its load threw; both branches now answer the same way. Measured on a live custom
-            // source whose reader read `cancel()` as terminal: the rebuild failed on stream info
-            // and the call still returned success.
-            if let failure { throw failure }
-            if loadGeneration != reloadGeneration { throw CancellationError() }
-            // The reload restores from its own pre-stopInternal snapshot, which a torn-down session
-            // no longer had anything in; replay the parked subtitle pick on top of it.
-            if resumesTornDownSession {
-                restoreSubtitleSelection(from: selection.subtitles, resumeAnchor: nil)
+            // AE#460 follow-up: 明确区分真正成功、被新操作取代取消与真实失败，避免被外部 stop()/load() 取代时误报成功。
+            switch outcome {
+            case .succeeded:
+                break
+            case .superseded:
+                throw CancellationError()
+            case .failed(let failure):
+                throw failure
             }
             return
         }
         guard let url = loadedURL else { return }
+
+        // 选项修正重载：拆旧管线前先对 URL 做一次预探测；探测失败时旧画面、播放位置与状态完全保留。
+        var preopenedProbe: Demuxer? = nil
+        var activeSelection = selection
+        if preservesSessionOnOpenFailure,
+           !loadedOptions.nativeRemoteHLS,
+           !(loadedOptions.isLive && RemoteHLSMediaSelection.isKnownLivePlaylist(url)) {
+            let generationBeforeProbe = loadGeneration
+            let optionsForProbe = loadedOptions
+            let probeHeaders = RequestHeaderStore(optionsForProbe.httpHeaders)
+            let probeTitleID = activeSelection.discTitleID
+            let probe = Demuxer()
+            inFlightProbeDemuxer = probe
+            defer { if inFlightProbeDemuxer === probe { inFlightProbeDemuxer = nil } }
+            do {
+                try await BlockingWork.detached(priority: .userInitiated) { [probe, url, optionsForProbe, probeHeaders, probeTitleID] in
+                    let probeProfile = DemuxerOpenProfile.playback.withProbeBudget(
+                        probesize: optionsForProbe.probesize, maxAnalyzeDuration: optionsForProbe.maxAnalyzeDuration)
+                        .withSequentialOrigin(optionsForProbe.sequentialOrigin,
+                                              declaredDuration: optionsForProbe.declaredDurationSeconds)
+                        .withHeldSourceConnection(optionsForProbe.heldSourceConnection)
+                        .skippingAttachments(optionsForProbe.skipsContainerAttachments)
+                        .withSourceOpenPolicy(optionsForProbe.sourceOpenPolicy)
+                        .withDiagnosticContext(optionsForProbe.sourceDiagnosticsContext)
+                        .withRequestHeaders(probeHeaders)
+                    try probe.open(
+                        url: url,
+                        extraHeaders: optionsForProbe.httpHeaders,
+                        profile: probeProfile,
+                        isLive: optionsForProbe.isLive,
+                        selectTitleID: probeTitleID
+                    )
+                }.value
+            } catch {
+                probe.markClosed()
+                if loadGeneration != generationBeforeProbe || Task.isCancelled {
+                    throw CancellationError()
+                }
+                EngineLog.emit(
+                    "[AetherEngine] reloadAtCurrentPosition pre-teardown probe failed: \(error); keeping active session",
+                    category: .engine
+                )
+                throw error
+            }
+            if loadGeneration != generationBeforeProbe || Task.isCancelled {
+                probe.markClosed()
+                BlockingWork.detached { probe.close() }
+                throw CancellationError()
+            }
+            preopenedProbe = probe
+            // 预探测期间旧会话持续正常播放，此处重新采样最新的播放状态与轨选，避免回跳或丢操作。
+            setLoadedAutoplay(sessionRebuildResumesPlaying)
+            activeSelection = consumeReloadSelection()
+        }
+
         // AE#464 round 2: not `currentTime`. A reload stacked behind one still in flight reads a clock
         // that load already zeroed, and rebuilds the session at its head. See `rebuildPosition`.
         let pos = positionForSessionRebuild
         // Snapshot the disc title before load()'s stopInternal wipes it, so a background-resumed disc image
         // keeps the title the user selected instead of reverting to the main title (#67).
-        let titleID = selection.discTitleID
+        let titleID = activeSelection.discTitleID
         // #170: session state the from-scratch load() would wipe and re-derive by auto-selection
         // (AirPlay LAN-swap reload, background-return reopen). The explicit audio pick rides the
         // load's own override contract (matching the custom-source branch above); the subtitle
         // session state is seeded into the load and the selection restored after it.
-        let audioToRestore = selection.audioTrackIndex
-        let carryover = selection.subtitles
+        // 若拆前预探测期间用户已经改选了新音轨，直接合并进本次重建，避免成功后二次重载。
+        let audioToRestore: Int?
+        if let deferredAudio = deferredAudioSelectionDuringReload,
+           audioTracks.isEmpty || audioTracks.contains(where: { $0.id == deferredAudio }) {
+            deferredAudioSelectionDuringReload = nil
+            audioToRestore = deferredAudio
+        } else {
+            audioToRestore = activeSelection.audioTrackIndex
+        }
+        let carryover = activeSelection.subtitles
         let wasPreservingSession = sessionPreservingReloadInFlight
         sessionPreservingReloadInFlight = true
         // #227: the reconcile has to run on every exit, including a thrown/superseded load, or an edge held
@@ -6588,6 +6793,9 @@ public final class AetherEngine: ObservableObject {
         // early and reconciled on its behalf, mid-teardown.
         defer {
             sessionPreservingReloadInFlight = wasPreservingSession
+            if !wasPreservingSession {
+                clearSubtitleIntentsDuringRebuild()
+            }
             if AetherEngine.rebuildOwnsHeldExternalPlaybackEdge(wasAlreadyRebuilding: wasPreservingSession) {
                 reconcileExternalPlaybackAfterReload()
             }
@@ -6600,8 +6808,10 @@ public final class AetherEngine: ObservableObject {
         var options = loadedOptions
         options.isLiveRejoin = options.isLive
         options.subtitleSessionCarryover = carryover
-        try await load(url: url, startPosition: resume, options: options,
-                       audioSourceStreamIndex: audioToRestore.map { Int32($0) }, discTitleID: titleID)
+        try await loadInternal(source: .url(url), startPosition: resume, options: options,
+                               audioSourceStreamIndex: audioToRestore.map { Int32($0) }, discTitleID: titleID,
+                               preopenedProbe: preopenedProbe, correctionContext: correction,
+                               reloadToken: reloadToken, preservesDeferredAudioSelection: true)
         // AE#711 follow-up: `load` autostarts from the flag it was handed; a play/pause that arrived
         // while it ran is the newer word.
         if let intent = transportIntentUnderReconstruction, intent != options.autoplay {
@@ -7456,11 +7666,14 @@ public final class AetherEngine: ObservableObject {
     /// It does not pause, stop, or otherwise change transport state; a `stop()` before the next load
     /// cancels it. PiP hosts do not need this: an active PiP window already forces the handover.
     public func prepareForItemReplacement() {
+        cancelPendingAudioSelection()
+        deferredAudioSelectionDuringReload = nil
         nextLoadRequestsInPlaceItemHandover = true
     }
 
     public func stop(resetDisplayCriteria: Bool = true, finalTeardown: Bool? = nil) {
         cancelPendingAudioSelection()
+        deferredAudioSelectionDuringReload = nil
         releaseHeldPicture(reason: "stop")
         nextLoadRequestsInPlaceItemHandover = false
         stopInternal(resetDisplayCriteria: resetDisplayCriteria,
@@ -7515,6 +7728,7 @@ public final class AetherEngine: ObservableObject {
         videoFormat = .sdr
         sourceDVBLCompatID = nil
         sourceDolbyVisionBaseLayerPresentable = false
+        sourceVideoColorTransfer = AVCOL_TRC_UNSPECIFIED
         sourceVideoFormat = .sdr
         sourceDVProfile = nil
         dolbyVisionConversion = nil
@@ -7553,6 +7767,8 @@ public final class AetherEngine: ObservableObject {
         loadedURL = nil
         isCustomSource = false
         customSourceIsSeekable = false
+        pendingOptionCorrectionReload = nil
+        clearSubtitleIntentsDuringRebuild()
     }
 
     /// Active AVPlayer on the native path, nil on SW path or when idle. Published so hosts driving an
@@ -8325,6 +8541,21 @@ public final class AetherEngine: ObservableObject {
             return
         }
         guard let url = loadedURL else { return }
+        if hasActiveSessionReloadForCurrentGeneration {
+            guard audioTracks.isEmpty || audioTracks.contains(where: { $0.id == index }) else {
+                EngineLog.emit(
+                    "[AetherEngine] selectAudioTrack: index=\(index) not in audioTracks (\(audioTracks.map { $0.id })), ignored during reload",
+                    category: .engine
+                )
+                return
+            }
+            EngineLog.emit(
+                "[AetherEngine] selectAudioTrack(\(index)): deferred until active reloadAtCurrentPosition finishes",
+                category: .engine
+            )
+            deferredAudioSelectionDuringReload = index
+            return
+        }
         guard audioTracks.contains(where: { $0.id == index }) else {
             EngineLog.emit(
                 "[AetherEngine] selectAudioTrack: index=\(index) not in audioTracks (\(audioTracks.map { $0.id })), ignored",
@@ -8354,15 +8585,30 @@ public final class AetherEngine: ObservableObject {
                 guard !Task.isCancelled, self.audioSelectionEpoch == epoch else { return }
                 if self.activeAudioTrackIndex == selected { continue }
                 let beforeReload = self.loadGeneration
-                let failure = await self.reloadWithAudioOverride(
+                let outcome = await self.reloadWithAudioOverrideOutcome(
                     url: url, audioStreamIndex: Int32(selected), expectedGeneration: beforeReload,
                     keepsDisplayRefusedMediaRoute: true)
-                // This rebuild owns one stopInternal generation. Background teardown or
-                // another SDK recovery cannot lend its successor to queued audio work.
-                guard !Task.isCancelled, self.audioSelectionEpoch == epoch, failure == nil,
-                      self.loadGeneration == beforeReload &+ 1 else { return }
+                guard !Task.isCancelled, self.audioSelectionEpoch == epoch,
+                      case .succeeded = outcome else { return }
             }
         }
+    }
+
+    /// `reloadAtCurrentPosition()` 退出后（含预探测失败保活与重建途中新选音轨）自动补切排队中的最新音轨。
+    private func flushDeferredAudioSelectionAfterReload() {
+        guard !nextLoadRequestsInPlaceItemHandover else {
+            deferredAudioSelectionDuringReload = nil
+            return
+        }
+        guard let nextAudio = deferredAudioSelectionDuringReload else { return }
+        deferredAudioSelectionDuringReload = nil
+        if case .error = state { return }
+        guard loadedURL != nil,
+              state != .idle,
+              activeAudioTrackIndex != nextAudio,
+              audioTracks.contains(where: { $0.id == nextAudio })
+        else { return }
+        selectAudioTrack(index: nextAudio)
     }
 
     /// Switch the active disc title (a Blu-ray playlist or DVD-Video title) mid-playback. Rebuilds the
@@ -8579,7 +8825,7 @@ public final class AetherEngine: ObservableObject {
     #endif
 
     /// Sodalite#175: the panel mode belongs to every engine still playing, so a reset waits for the last one out.
-    private func resetDisplayCriteriaRespectingOthers() {
+    func resetDisplayCriteriaRespectingOthers() {
         let id = ObjectIdentifier(self)
         if SharedOutputCoordinator.shared.othersActive(besides: id) {
             let controller = displayCriteria

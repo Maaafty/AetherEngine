@@ -2466,6 +2466,14 @@ extension AetherEngine {
     ///
     /// `resumePlaying` is the transport the rebuild comes back in; nil reads the session's own
     /// (`sessionRebuildResumesPlaying`, AE#464 round 2), which is what an audio or title pick wants.
+    /// `reloadWithAudioOverrideOutcome` 的三态结果：严格区分真正成功、被新操作取代取消与真实失败。
+    enum AudioOverrideReloadOutcome {
+        case succeeded
+        case superseded
+        case failed(Error)
+    }
+
+    /// 供上游既有单测兼容调用的薄壳：仅暴露失败错误，取消/取代与成功均返回 `nil`。
     @discardableResult
     func reloadWithAudioOverride(
         url: URL,
@@ -2475,13 +2483,111 @@ extension AetherEngine {
         resumeOverride: Double? = nil,
         resumePlaying: Bool? = nil,
         restoredDeinterlaceWarmupDecision: Bool? = nil,
-        keepsDisplayRefusedMediaRoute: Bool = false
+        keepsDisplayRefusedMediaRoute: Bool = false,
+        refreshesDisplayFormat: Bool = false,
+        preservesSessionOnOpenFailure: Bool = false
     ) async -> Error? {
+        switch await reloadWithAudioOverrideOutcome(
+            url: url,
+            audioStreamIndex: audioStreamIndex,
+            expectedGeneration: expectedGeneration,
+            discTitleIDOverride: discTitleIDOverride,
+            resumeOverride: resumeOverride,
+            resumePlaying: resumePlaying,
+            restoredDeinterlaceWarmupDecision: restoredDeinterlaceWarmupDecision,
+            keepsDisplayRefusedMediaRoute: keepsDisplayRefusedMediaRoute,
+            refreshesDisplayFormat: refreshesDisplayFormat,
+            preservesSessionOnOpenFailure: preservesSessionOnOpenFailure
+        ) {
+        case .failed(let error):
+            return error
+        case .succeeded, .superseded:
+            return nil
+        }
+    }
+
+    func reloadWithAudioOverrideOutcome(
+        url: URL,
+        audioStreamIndex: Int32?,
+        expectedGeneration: UInt64,
+        discTitleIDOverride: Int? = nil,
+        resumeOverride: Double? = nil,
+        resumePlaying: Bool? = nil,
+        restoredDeinterlaceWarmupDecision: Bool? = nil,
+        keepsDisplayRefusedMediaRoute: Bool = false,
+        refreshesDisplayFormat: Bool = false,
+        preservesSessionOnOpenFailure: Bool = false,
+        correctionContext: OptionCorrectionReloadRequest? = nil,
+        reloadToken: ActiveSessionReloadToken? = nil,
+        parkedSubtitleCarryover: SubtitleSessionCarryover? = nil
+    ) async -> AudioOverrideReloadOutcome {
         // Liveness guard: a stop()/load() between scheduling and here would resurrect a dismissed session or kill the successor. Generation captured at schedule time; both stop() and load() invalidate it.
         guard loadGeneration == expectedGeneration, loadedURL != nil else {
             EngineLog.emit("[AetherEngine] reload superseded before start; ignored", category: .engine)
-            return nil
+            return .superseded
         }
+
+        // Preserve the caller's probe budget (#68) across the reopen so an audio/title switch doesn't re-incur the full find_stream_info cost the caller paid to avoid.
+        let reloadProfile = DemuxerOpenProfile.playback.withProbeBudget(
+            probesize: loadedOptions.probesize, maxAnalyzeDuration: loadedOptions.maxAnalyzeDuration)
+            .skippingAttachments()
+            .withSourceOpenPolicy(loadedOptions.sourceOpenPolicy)
+            .withDiagnosticContext(loadedOptions.sourceDiagnosticsContext)
+            .withRequestHeaders(sessionRequestHeaders)
+
+        // 选项修正重载且自定义源支持独立读取器时，先在拆旧管线之前预打开并探测新源；
+        // 探测失败则完整保留当前播放画面、位置与状态，不进入 `.error`。
+        var preopenedBeforeTeardown: Demuxer? = nil
+        defer {
+            if let unused = preopenedBeforeTeardown {
+                unused.markClosed()
+                BlockingWork.detached { unused.close() }
+            }
+        }
+        if preservesSessionOnOpenFailure,
+           isCustomSource,
+           let reader = customReader,
+           let independentReader = reader.makeIndependentReader() {
+            let hint = customFormatHint
+            let isLiveReload = loadedOptions.isLive
+            let discCacheKey = url.absoluteString
+            let preopenTitle = discTitleIDOverride ?? activeDiscTitleID
+            let probe = Demuxer()
+            inFlightProbeDemuxer = probe
+            defer { if inFlightProbeDemuxer === probe { inFlightProbeDemuxer = nil } }
+            do {
+                try await BlockingWork.detached(priority: .userInitiated) {
+                    try probe.open(
+                        reader: independentReader,
+                        formatHint: hint,
+                        profile: reloadProfile,
+                        isLive: isLiveReload,
+                        selectTitleID: preopenTitle,
+                        discCacheKey: discCacheKey,
+                        ownsReader: true
+                    )
+                }.value
+            } catch {
+                probe.markClosed()
+                if loadGeneration != expectedGeneration || Task.isCancelled {
+                    EngineLog.emit("[AetherEngine] reload superseded during pre-teardown custom probe; unwinding", category: .engine)
+                    return .superseded
+                }
+                EngineLog.emit(
+                    "[AetherEngine] reload: pre-teardown custom reader probe failed: \(error); keeping active session",
+                    category: .engine
+                )
+                return .failed(error)
+            }
+            if loadGeneration != expectedGeneration || Task.isCancelled {
+                probe.markClosed()
+                BlockingWork.detached { probe.close() }
+                EngineLog.emit("[AetherEngine] reload superseded after pre-teardown custom probe; unwinding", category: .engine)
+                return .superseded
+            }
+            preopenedBeforeTeardown = probe
+        }
+
         // #227 round 2: this is a session-preserving rebuild exactly like `reloadAtCurrentPosition`'s
         // URL branch, and it tears down the very item the external-playback KVO watches, so it has to
         // hold the same edge. #227 put the hold on that one branch only, which left the three rebuilds
@@ -2500,6 +2606,9 @@ extension AetherEngine {
             // a nested one that reconciled would start a reload inside the teardown of the rebuild
             // still running, which is #227's loop entered from the inside instead of from the KVO.
             sessionPreservingReloadInFlight = wasPreservingSession
+            if !wasPreservingSession {
+                clearSubtitleIntentsDuringRebuild()
+            }
             if AetherEngine.rebuildOwnsHeldExternalPlaybackEdge(wasAlreadyRebuilding: wasPreservingSession) {
                 reconcileExternalPlaybackAfterReload()
             }
@@ -2508,6 +2617,17 @@ extension AetherEngine {
         // already playing so an audio switch / background-resume doesn't silently revert to the main title (#67).
         let outgoingDiscTitleID = activeDiscTitleID
         let titleToReopen = discTitleIDOverride ?? outgoingDiscTitleID
+        // 若拆前预探测期间用户已经改选了新音轨，直接合并进本次重建，避免成功后二次重载。
+        let effectiveAudioStreamIndex: Int32?
+        if let deferredAudio = deferredAudioSelectionDuringReload,
+           audioTracks.isEmpty || audioTracks.contains(where: { $0.id == deferredAudio }) {
+            deferredAudioSelectionDuringReload = nil
+            effectiveAudioStreamIndex = Int32(deferredAudio)
+        } else if preopenedBeforeTeardown != nil {
+            effectiveAudioStreamIndex = activeAudioTrackIndex.map { Int32($0) } ?? audioStreamIndex
+        } else {
+            effectiveAudioStreamIndex = audioStreamIndex
+        }
         // resumeOverride 0 restarts a title switch at the new title's head; nil keeps the current playhead.
         // AE#464 round 2: "the current playhead" is not `currentTime` while another load is in flight,
         // which has already zeroed that clock. See `AetherEngine.rebuildPosition`.
@@ -2542,14 +2662,16 @@ extension AetherEngine {
         let preservedActiveImageCues = Self.activeImageCues(in: subtitleCues, at: preSwitchSourceTime)
         let secondaryToResume = secondarySelectionForRebuild
         EngineLog.emit(
-            "[AetherEngine] reload begin: audioStream=\(audioStreamIndex.map(String.init) ?? "nil") resumeAt=\(String(format: "%.2f", resumeAt))s embeddedSub=\(embeddedStreamToResume) sidecar=\(sidecarToResume?.lastPathComponent ?? "nil")",
+            "[AetherEngine] reload begin: audioStream=\(effectiveAudioStreamIndex.map(String.init) ?? "nil") resumeAt=\(String(format: "%.2f", resumeAt))s embeddedSub=\(embeddedStreamToResume) sidecar=\(sidecarToResume?.lastPathComponent ?? "nil")",
             category: .engine
         )
 
         // Audit LIF-102: read before `.loading`, which is the state this rebuild is about to hide the
         // session's transport behind. The audio pick never wrote it into `loadedOptions.autoplay`
         // (that is the mount flag there), so the rebuild used to end in an unconditional `play()`.
-        let resumesPlaying = resumePlaying ?? sessionRebuildResumesPlaying
+        let resumesPlaying = preopenedBeforeTeardown != nil
+            ? sessionRebuildResumesPlaying
+            : (resumePlaying ?? sessionRebuildResumesPlaying)
         state = .loading
         // AE#464 round 2: this branch reaches `loadSoftware` / `loadNative` rather than `load`, so it
         // parks its own rebuild position for anything that stacks behind it. Round 3 parks the
@@ -2596,11 +2718,11 @@ extension AetherEngine {
         let mediaServicesWereReset = consumeMediaServicesReset()
         claimSoftwarePathTakeover()   // AE#629
         // Keep the current native item through an ordinary audio switch, but never reuse a host
-        // invalidated by a media-services reset (audit LIF-104).
-        let keepAudioSwitchItem = audioStreamIndex != nil && discTitleIDOverride == nil
+        // invalidated by a media-services reset (audit LIF-104) or a reload changing dynamic range.
+        let keepAudioSwitchItem = !refreshesDisplayFormat && effectiveAudioStreamIndex != nil && discTitleIDOverride == nil
             && !targetSoftwarePath && !mediaServicesWereReset && nativeHost?.avPlayer.currentItem != nil
         // The software path rebuilds its host and layer, and `stop()` flushes the old one to black.
-        let holdsSoftwarePicture = audioStreamIndex != nil && discTitleIDOverride == nil
+        let holdsSoftwarePicture = !refreshesDisplayFormat && effectiveAudioStreamIndex != nil && discTitleIDOverride == nil
             && targetSoftwarePath && softwareHost != nil
         if keepAudioSwitchItem || holdsSoftwarePicture {
             if keepAudioSwitchItem { nativeHost?.pause() }
@@ -2609,7 +2731,7 @@ extension AetherEngine {
             // A stop() or load() that landed while the frame was read owns the engine now.
             guard loadGeneration == heldGeneration, !Task.isCancelled else {
                 releaseHeldPicture(reason: "rebuild superseded")
-                return nil
+                return .superseded
             }
         }
         // AE#849: read before the teardown resets it. See `MasterFallbackDecision.audioSwitchKeepsMediaRoute`.
@@ -2629,6 +2751,8 @@ extension AetherEngine {
         if mediaServicesWereReset { dropAudioPlayerHostAfterMediaServicesReset() }
         EngineLog.emit("[AetherEngine] reload: stopInternal done (\(elapsedMs(since: reloadStart))ms)", category: .engine)
         let gen = loadGeneration
+        correctionContext?.ownedTeardownGeneration = gen
+        reloadToken?.ownedTeardownGeneration = gen
         // Audit LIF-101: the same settle point as `load`, for the same readiness waypoint.
         beginLoadInFlight(gen)
         defer { endLoadInFlight(gen) }
@@ -2636,76 +2760,73 @@ extension AetherEngine {
         lastDetectedVideoCodec = preservedVideoCodec
         lastRequiresDeinterlaceWarmup = preservedRequiresDeinterlaceWarmup
 
-        // Custom sources: no URL to reopen; rebuild on the retained reader. Demuxer opens at byte 0; loadSoftware/loadNative seek to startPosition.
-        // Preserve the caller's probe budget (#68) across the reopen so an audio/title switch doesn't re-incur the full find_stream_info cost the caller paid to avoid.
-        let reloadProfile = DemuxerOpenProfile.playback.withProbeBudget(
-            probesize: loadedOptions.probesize, maxAnalyzeDuration: loadedOptions.maxAnalyzeDuration)
-            .skippingAttachments()
-            .withSourceOpenPolicy(loadedOptions.sourceOpenPolicy)
-            .withDiagnosticContext(loadedOptions.sourceDiagnosticsContext)
-        var customPreopened: Demuxer? = nil
-        if isCustomSource, let reader = customReader {
-            let hint = customFormatHint
-            do {
-                let isLiveReload = loadedOptions.isLive
-                let discCacheKey = url.absoluteString
-                customPreopened = try await BlockingWork.detached(priority: .userInitiated) {
-                    let d = Demuxer()
-                    // isLive preserved: a live custom source must not trigger SEEK_END on reopen.
-                    // selectTitleID rebuilds the disc concat stream for the chosen title (#67).
-                    // discCacheKey reuses the disc recognition cached at load so an audio switch on a
-                    // remote ISO does not re-parse the UDF directory / playlists (#76).
-                    try d.open(reader: reader, formatHint: hint, profile: reloadProfile, isLive: isLiveReload, selectTitleID: titleToReopen, discCacheKey: discCacheKey)
-                    return d
-                }.value
-            } catch {
-                // A superseded or caller-cancelled reopen is not a reload failure.
+        // 若拆旧管线前已预探测打开成功，直接复用该 Demuxer；否则按片源类型（自定义读取器 / 非自定义光盘 URL）重新打开。
+        var customPreopened: Demuxer? = preopenedBeforeTeardown
+        preopenedBeforeTeardown = nil
+        if customPreopened == nil {
+            if isCustomSource, let reader = customReader {
+                let hint = customFormatHint
+                do {
+                    let isLiveReload = loadedOptions.isLive
+                    let discCacheKey = url.absoluteString
+                    customPreopened = try await BlockingWork.detached(priority: .userInitiated) {
+                        let d = Demuxer()
+                        // isLive preserved: a live custom source must not trigger SEEK_END on reopen.
+                        // selectTitleID rebuilds the disc concat stream for the chosen title (#67).
+                        // discCacheKey reuses the disc recognition cached at load so an audio switch on a
+                        // remote ISO does not re-parse the UDF directory / playlists (#76).
+                        try d.open(reader: reader, formatHint: hint, profile: reloadProfile, isLive: isLiveReload, selectTitleID: titleToReopen, discCacheKey: discCacheKey)
+                        return d
+                    }.value
+                } catch {
+                    // A superseded or caller-cancelled reopen is not a reload failure.
+                    if loadGeneration != gen || Task.isCancelled {
+                        EngineLog.emit("[AetherEngine] reload superseded during custom reader reopen; unwinding", category: .engine)
+                        return .superseded
+                    }
+                    EngineLog.emit("[AetherEngine] reload: custom reader reopen failed: \(error)", category: .engine)
+                    activeAudioTrackIndex = previousAudioIndex
+                    publishError(.reloadFailed, "Reload failed: \(error.localizedDescription)", underlying: error)
+                    return .failed(error)
+                }
                 if loadGeneration != gen || Task.isCancelled {
-                    EngineLog.emit("[AetherEngine] reload superseded during custom reader reopen; unwinding", category: .engine)
-                    return nil
+                    customPreopened?.markClosed()
+                    if let d = customPreopened {
+                        BlockingWork.detached { d.close() }
+                    }
+                    EngineLog.emit("[AetherEngine] reload superseded after reader reopen; unwinding", category: .engine)
+                    return .superseded
                 }
-                EngineLog.emit("[AetherEngine] reload: custom reader reopen failed: \(error)", category: .engine)
-                activeAudioTrackIndex = previousAudioIndex
-                publishError(.reloadFailed, "Reload failed: \(error.localizedDescription)", underlying: error)
-                return error
-            }
-            if loadGeneration != gen {
-                customPreopened?.markClosed()
-                if let d = customPreopened {
-                    BlockingWork.detached { d.close() }
+            } else if !isCustomSource, titleToReopen != nil {
+                // URL/local disc audio switch: the backend would otherwise reopen by URL with no title id and
+                // silently revert to the main title. Preopen the disc demuxer with the title so the selection
+                // survives the reload (#67). Non-disc URL sources keep customPreopened nil and reopen by URL.
+                let headers = loadedOptions.httpHeaders
+                do {
+                    customPreopened = try await BlockingWork.detached(priority: .userInitiated) {
+                        let d = Demuxer()
+                        try d.open(url: url, extraHeaders: headers, profile: reloadProfile, selectTitleID: titleToReopen)
+                        return d
+                    }.value
+                } catch {
+                    // A superseded or caller-cancelled reopen is not a reload failure.
+                    if loadGeneration != gen || Task.isCancelled {
+                        EngineLog.emit("[AetherEngine] reload superseded during disc URL reopen; unwinding", category: .engine)
+                        return .superseded
+                    }
+                    EngineLog.emit("[AetherEngine] reload: disc URL reopen failed: \(error)", category: .engine)
+                    activeAudioTrackIndex = previousAudioIndex
+                    publishError(.reloadFailed, "Reload failed: \(error.localizedDescription)", underlying: error)
+                    return .failed(error)
                 }
-                EngineLog.emit("[AetherEngine] reload superseded after reader reopen; unwinding", category: .engine)
-                return nil
-            }
-        } else if titleToReopen != nil {
-            // URL/local disc audio switch: the backend would otherwise reopen by URL with no title id and
-            // silently revert to the main title. Preopen the disc demuxer with the title so the selection
-            // survives the reload (#67). Non-disc URL sources keep customPreopened nil and reopen by URL.
-            let headers = loadedOptions.httpHeaders
-            do {
-                customPreopened = try await BlockingWork.detached(priority: .userInitiated) {
-                    let d = Demuxer()
-                    try d.open(url: url, extraHeaders: headers, profile: reloadProfile, selectTitleID: titleToReopen)
-                    return d
-                }.value
-            } catch {
-                // A superseded or caller-cancelled reopen is not a reload failure.
                 if loadGeneration != gen || Task.isCancelled {
-                    EngineLog.emit("[AetherEngine] reload superseded during disc URL reopen; unwinding", category: .engine)
-                    return nil
+                    customPreopened?.markClosed()
+                    if let d = customPreopened {
+                        BlockingWork.detached { d.close() }
+                    }
+                    EngineLog.emit("[AetherEngine] reload superseded after disc URL reopen; unwinding", category: .engine)
+                    return .superseded
                 }
-                EngineLog.emit("[AetherEngine] reload: disc URL reopen failed: \(error)", category: .engine)
-                activeAudioTrackIndex = previousAudioIndex
-                publishError(.reloadFailed, "Reload failed: \(error.localizedDescription)", underlying: error)
-                return error
-            }
-            if loadGeneration != gen {
-                customPreopened?.markClosed()
-                if let d = customPreopened {
-                    BlockingWork.detached { d.close() }
-                }
-                EngineLog.emit("[AetherEngine] reload superseded after disc URL reopen; unwinding", category: .engine)
-                return nil
             }
         }
 
@@ -2764,16 +2885,99 @@ extension AetherEngine {
             }
         }
 
+        // 若本次修正改变了动态范围或显示匹配选项（例如 BDMV 切换杜比视界与 HDR10 基础层），
+        // 重新计算目标格式、刷新系统显示匹配并更新 `videoFormat`，与 `load()` 保持一致。
+        var refreshedPanelHDR: Bool? = nil
+        var refreshedDisplayCaps: DisplayCapabilities? = nil
+        var refreshedCriteriaUnchanged = false
+        if refreshesDisplayFormat {
+            if let pre = customPreopened,
+               pre.videoStreamIndex >= 0,
+               let stream = pre.stream(at: pre.videoStreamIndex),
+               let codecpar = stream.pointee.codecpar {
+                sourceVideoColorTransfer = codecpar.pointee.color_trc
+            }
+            let observedDisplayCaps = Self.displayCapabilities
+            let sessionDisplayCaps = observedDisplayCaps.assertingDolbyVision(loadedOptions.panelPresentsDolbyVision)
+            let presentsBaseLayer = loadedOptions.dolbyVisionHandling == .baseLayerOnly
+                && sourceDolbyVisionBaseLayerPresentable
+            let effectiveFormat = Self.effectiveVideoFormat(
+                detected: sourceVideoFormat,
+                baseTransfer: sourceVideoColorTransfer,
+                capabilities: presentsBaseLayer ? sessionDisplayCaps.withoutDolbyVision() : sessionDisplayCaps
+            )
+            let requestsDVTag = (sourceVideoFormat == .dolbyVision) && !presentsBaseLayer
+            let snappedRate = FrameRateSnap.snap(sourceVideoFrameRate ?? 0)
+            switch Self.loadDisplayCriteriaAction(
+                engineWritesCriteria: loadedOptions.engineWritesDisplayCriteria,
+                audioOnlyPath: false
+            ) {
+            case .applyFresh:
+                let codecTag: FourCharCode? = requestsDVTag ? 0x64766831 : nil
+                switch displayCriteria.apply(
+                    format: effectiveFormat,
+                    frameRate: snappedRate,
+                    codecTag: codecTag,
+                    omitColorExtensions: loadedOptions.omitCriteriaColorExtensions
+                ) {
+                case .willSwitch:
+                    await displayCriteria.waitForSwitch(
+                        consumesRecord: false,
+                        isCurrent: { self.loadGeneration == gen }
+                    )
+                    if loadGeneration != gen || Task.isCancelled {
+                        customPreopened?.markClosed()
+                        if let d = customPreopened {
+                            BlockingWork.detached { d.close() }
+                        }
+                        return .superseded
+                    }
+                case .applied:
+                    break
+                case .unchanged:
+                    refreshedCriteriaUnchanged = true
+                }
+            case .clearStale:
+                resetDisplayCriteriaRespectingOthers()
+                if !loadedOptions.engineWritesDisplayCriteria { displayCriteria.armSwitchObservation() }
+            }
+            let criteriaPanelReadout =
+                loadedOptions.awaitsInboundCriteriaWrite ? nil : displayCriteria.currentPanelIsHDR()
+            let panelHDRAfterHandshake = Self.sessionPanelPresentsHDR(
+                hostAsserts: loadedOptions.panelIsInHDRMode,
+                criteriaReadout: criteriaPanelReadout
+            )
+            let routingPanelHDR = Self.sessionRoutesAsHDRPanel(
+                panelPresentsHDR: panelHDRAfterHandshake,
+                attemptWhenUnproven: loadedOptions.attemptsHDRMasterOnUnprovenPanel,
+                displayEligibleForHDR: observedDisplayCaps.supportsHDR,
+                panelRefusedHDRMaster: Self.panelRefusedHDRMaster
+            )
+            sessionPanelHDRReadout = criteriaPanelReadout
+            sessionObservedDisplayCaps = observedDisplayCaps
+            #if os(iOS) || os(macOS)
+            videoFormat = effectiveFormat
+            #else
+            videoFormat = Self.presentedVideoFormat(
+                effectiveFormat: effectiveFormat,
+                panelPresentsHDR: panelHDRAfterHandshake,
+                sourceCarriesHDR10Plus: sourceCarriesHDR10PlusMetadata
+            )
+            #endif
+            refreshedPanelHDR = routingPanelHDR
+            refreshedDisplayCaps = sessionDisplayCaps
+        }
+
         do {
             let loadStart = DispatchTime.now()
             if targetSoftwarePath {
-                EngineLog.emit("[AetherEngine] reload: loadSoftware enter audio=\(audioStreamIndex.map(String.init) ?? "nil") resumeAt=\(String(format: "%.2f", resumeAt))s", category: .engine)
+                EngineLog.emit("[AetherEngine] reload: loadSoftware enter audio=\(effectiveAudioStreamIndex.map(String.init) ?? "nil") resumeAt=\(String(format: "%.2f", resumeAt))s", category: .engine)
                 try await loadSoftware(
                     url: url,
                     sourceHTTPHeaders: loadedOptions.httpHeaders,
                     startPosition: LiveReloadPolicy.resumePosition(
                         isLive: loadedOptions.isLive, currentTime: resumeAt),
-                    audioSourceStreamIndex: audioStreamIndex,
+                    audioSourceStreamIndex: effectiveAudioStreamIndex,
                     isLive: loadedOptions.isLive,
                     dvrWindowSeconds: loadedOptions.dvrWindowSeconds,
                     preopenedDemuxer: customPreopened,
@@ -2785,7 +2989,7 @@ extension AetherEngine {
                 EngineLog.emit("[AetherEngine] reload: loadSoftware done (\(elapsedMs(since: loadStart))ms)", category: .engine)
                 playbackBackend = .software
                 lastRequiresDeinterlaceWarmup = reopenedRequiresDeinterlaceWarmup
-                activeAudioTrackIndex = audioStreamIndex.map { Int($0) }
+                activeAudioTrackIndex = effectiveAudioStreamIndex.map { Int($0) }
                 activeVideoDecoder = Self.videoDecoderLabel(
                     codecID: preservedVideoCodec,
                     isSoftware: !(softwareHost?.usesHardwareVideoDecoder ?? false)
@@ -2800,12 +3004,12 @@ extension AetherEngine {
                 if transportIntentUnderReconstruction ?? resumesPlaying { softwareHost?.play() }
                 else { softwareHost?.pause() }
             } else {
-                EngineLog.emit("[AetherEngine] reload: loadNative enter audio=\(audioStreamIndex.map(String.init) ?? "nil") resumeAt=\(String(format: "%.2f", resumeAt))s", category: .engine)
+                EngineLog.emit("[AetherEngine] reload: loadNative enter audio=\(effectiveAudioStreamIndex.map(String.init) ?? "nil") resumeAt=\(String(format: "%.2f", resumeAt))s", category: .engine)
                 // #339: the only write this reload can still produce is a sole-writer host's re-write on the
                 // swapped item, which happens inside loadNative. Arm before it, or the gate below is again
                 // reading a flag for a switch whose notifications it was not registered for.
                 if !loadedOptions.engineWritesDisplayCriteria { displayCriteria.armSwitchObservation() }
-                let reloadRoutingPanelHDR = Self.reloadRoutesAsHDRPanel(
+                let reloadRoutingPanelHDR = refreshedPanelHDR ?? Self.reloadRoutesAsHDRPanel(
                     hostAsserts: loadedOptions.panelIsInHDRMode,
                     criteriaReadoutAtLoad: sessionPanelHDRReadout,
                     attemptWhenUnproven: loadedOptions.attemptsHDRMasterOnUnprovenPanel,
@@ -2819,7 +3023,7 @@ extension AetherEngine {
                         + " eligible=\(sessionDisplayEligibleForHDR) refusedLatch=\(Self.panelRefusedHDRMaster))",
                         category: .session)
                 }
-                let reloadDisplayCaps = Self.reloadDisplayCapabilities(
+                let reloadDisplayCaps = refreshedDisplayCaps ?? Self.reloadDisplayCapabilities(
                     observedAtLoad: sessionObservedDisplayCaps,
                     hostAssertsDolbyVision: loadedOptions.panelPresentsDolbyVision,
                     readNow: { Self.displayCapabilities })
@@ -2843,7 +3047,7 @@ extension AetherEngine {
                     // Live rejoins at the live edge (see loadSoftware above).
                     startPosition: LiveReloadPolicy.resumePosition(
                         isLive: loadedOptions.isLive, currentTime: resumeAt),
-                    audioSourceStreamIndex: audioStreamIndex,
+                    audioSourceStreamIndex: effectiveAudioStreamIndex,
                     keepDvh1TagWithoutDV: loadedOptions.keepDvh1TagWithoutDV,
                     forceDolbyVisionOnNonDVDisplay: loadedOptions.forceDolbyVisionOnNonDVDisplay,
                     dolbyVisionHandling: loadedOptions.dolbyVisionHandling,
@@ -2861,7 +3065,7 @@ extension AetherEngine {
                     // Live reload = live REJOIN: skip initial seek so AVPlayer joins at edge-minus-holdback, not the stale rebuilt start. See LiveReloadPolicy.
                     liveRejoin: loadedOptions.isLive,
                     preopenedDemuxer: customPreopened,
-                    keepsMediaPlaylistRoute: keepsMediaRoute,
+                    keepsMediaPlaylistRoute: refreshesDisplayFormat ? false : keepsMediaRoute,
                     autostarts: transportIntentUnderReconstruction ?? resumesPlaying,
                     generation: gen
                 )
@@ -2882,7 +3086,7 @@ extension AetherEngine {
                 await awaitingDisplaySwitch(generation: gen) {
                     await displayCriteria.waitForSwitch(
                         startGrace: Self.playGateGrace(
-                            criteriaUnchanged: false,
+                            criteriaUnchanged: refreshesDisplayFormat ? refreshedCriteriaUnchanged : false,
                             criteriaWrittenBeforeLoad: !loadedOptions.awaitsInboundCriteriaWrite,
                             formatKnown: true,
                             effectiveFormat: videoFormat,
@@ -2911,9 +3115,9 @@ extension AetherEngine {
             EngineLog.emit("[AetherEngine] reload: state=\(state == .playing ? ".playing" : ".paused") total=\(elapsedMs(since: reloadStart))ms", category: .engine)
         } catch is CancellationError {
             // Superseded by a newer load/stop: it owns the engine state.
-            return nil
+            return .superseded
         } catch {
-            guard loadGeneration == gen, !Task.isCancelled else { return nil }
+            guard loadGeneration == gen, !Task.isCancelled else { return .superseded }
             releaseHeldPicture(reason: "rebuild failed")
             EngineLog.emit(
                 "[AetherEngine] selectAudioTrack reload failed: \(error), playback stopped",
@@ -2921,7 +3125,7 @@ extension AetherEngine {
             )
             activeAudioTrackIndex = previousAudioIndex
             publishError(.audioTrackSwitchFailed, "Audio track switch failed: \(error.localizedDescription)", underlying: error)
-            return error
+            return .failed(error)
         }
 
         // Reload succeeded (failure paths returned above). Re-establish disc state stopInternal wiped.
@@ -2945,35 +3149,90 @@ extension AetherEngine {
             activeDiscTitleID = nil
         }
 
-        // Re-arm subtitle: sidecar branch wins because loadedSidecarURL is set only for sidecar sources.
-        if let sidecar = sidecarToResume {
-            // #170: an active external track (#88) re-arms through its synthetic id so the
-            // published selection stays on the track (the registry survives stopInternal on this
-            // path); one-shot sidecar selections keep the URL-only route.
-            if let active = activeTrackToResume, externalSubtitleRegistry[active] != nil {
-                selectSubtitleTrack(index: active, startAt: preSwitchSourceTime)
-            } else {
-                selectSidecarSubtitle(url: sidecar)
+        // Re-arm subtitle:
+        // 若为后台释放后恢复自定义源（parkedSubtitleCarryover != nil），在此直接完成唯一一次字幕恢复
+        // （同样以重载期间用户最新意图优先），不再于外层重复覆盖一次旧快照。
+        if let parkedSubtitleCarryover {
+            restoreSubtitleSelection(from: parkedSubtitleCarryover, resumeAnchor: nil)
+            guard loadGeneration == gen, !Task.isCancelled else { return .superseded }
+            return .succeeded
+        }
+
+        // 重载期间用户主动发出的最新字幕操作（关闭/切换）优先级高于重载前快照。
+        let primaryIntent = primarySubtitleIntentDuringRebuild
+        primarySubtitleIntentDuringRebuild = nil
+        let secondaryIntent = secondarySubtitleIntentDuringRebuild
+        secondarySubtitleIntentDuringRebuild = nil
+        isApplyingRebuildSubtitleRestore = true
+        defer { isApplyingRebuildSubtitleRestore = false }
+
+        let primaryAction = Self.resolveRebuildPrimarySubtitleAction(
+            snapshotSidecarURL: sidecarToResume,
+            snapshotActiveTrackID: activeTrackToResume,
+            snapshotExternalTrackExists: activeTrackToResume.map { externalSubtitleRegistry[$0] != nil } ?? false,
+            snapshotEmbeddedStreamIndex: embeddedStreamToResume,
+            intentDuringRebuild: primaryIntent
+        )
+        switch primaryAction {
+        case .none:
+            break
+        case .clear:
+            hostExplicitSubtitleAction = true
+            if isSubtitleActive || activeSubtitleTrackIndex != nil || loadedSidecarURL != nil {
+                clearSubtitle()
             }
-        } else if embeddedStreamToResume >= 0 {
+        case .selectTrack(let index, let preservesImageCues):
+            if primaryIntent != nil { hostExplicitSubtitleAction = true }
             // #112 (audio-switch reanchor): pass the pre-stopInternal source PTS explicitly; the parameterless form
             // reads the live sourceTime, which has collapsed to the playlist axis here (shift reset, not yet
             // republished) and would re-arm the reader ~shift seconds behind the line.
-            selectSubtitleTrack(index: Int(embeddedStreamToResume), startAt: preSwitchSourceTime)
+            selectSubtitleTrack(index: index, startAt: preSwitchSourceTime)
             // #112 full umbau: re-seed the on-screen bitmap line the switch would otherwise drop. selectSubtitleTrack
             // cleared subtitleCues and spawned a fresh reader; restore the pre-switch visible cues so the line stays
             // up until the reader's reconstruction pass republishes it (its first composition trims these cleanly).
-            if !preservedActiveImageCues.isEmpty, subtitleCues.isEmpty {
+            if preservesImageCues, !preservedActiveImageCues.isEmpty, subtitleCues.isEmpty {
                 subtitleCues = preservedActiveImageCues
             }
+        case .selectSidecar(let url, let headers):
+            if primaryIntent != nil { hostExplicitSubtitleAction = true }
+            startSidecarDecode(url: url, httpHeaders: headers, externalTrackID: nil)
         }
-        restoreSecondarySubtitleAfterRebuild(
-            externalID: secondaryToResume.externalID, sidecarURL: secondaryToResume.sidecarURL,
-            embeddedIndex: secondaryToResume.embeddedIndex, startAt: preSwitchSourceTime)
+
+        let secondaryAction = Self.resolveRebuildSecondarySubtitleAction(
+            snapshotExternalID: secondaryToResume.externalID,
+            snapshotExternalTrackExists: secondaryToResume.externalID.map { externalSubtitleRegistry[$0] != nil } ?? false,
+            snapshotSidecarURL: secondaryToResume.sidecarURL,
+            snapshotEmbeddedIndex: secondaryToResume.embeddedIndex,
+            intentDuringRebuild: secondaryIntent
+        )
+        switch secondaryAction {
+        case .none:
+            break
+        case .clear:
+            hostExplicitSubtitleAction = true
+            if isSecondarySubtitleActive || activeSecondaryExternalSubtitleTrackID != nil
+                || activeSecondaryEmbeddedSubtitleStreamIndex >= 0 || loadedSecondarySidecarURL != nil {
+                clearSecondarySubtitle()
+            }
+        case .selectTrack(let index):
+            selectSecondarySubtitleTrack(index: index, startAt: preSwitchSourceTime)
+        case .selectSidecar(let url, let headers):
+            selectSecondarySidecarSubtitle(url: url, httpHeaders: headers)
+        }
+
         // #170: replay the native-rendition pick onto the rebuilt item, the way the #65 recovery
         // does; the table was rebuilt from the preserved track list, so a rendering-derived
         // ordinal recomputes to the same rendition and a host-positional one replays as-is.
-        if let ordinal = Self.nativeOrdinalToReplay(
+        if let pending = pendingNativeRenderingRequest {
+            pendingNativeRenderingRequest = nil
+            setNativeSubtitleRendering(pending)
+        } else if case .cleared = primaryIntent {
+            // 重载期间已显式关闭主字幕，不再重放重载前的原生字幕轨。
+            setNativeSubtitleSelected(track: nil)
+        } else if primaryIntent != nil {
+            // 重载期间主动换了内嵌/外挂字幕：按当前原生渲染开关立即提交最新映射（无原生轨则自动关闭旧轨）。
+            applyNativeSubtitleRenderingNow(nativeSubtitleRenderingRequested)
+        } else if let ordinal = Self.nativeOrdinalToReplay(
             previousOrdinal: reapplyOrdinalToRestore,
             matchesActiveTrack: reapplyMatchesActiveTrack,
             previousActiveTrack: activeTrackToResume,
@@ -2986,7 +3245,8 @@ extension AetherEngine {
             )
             setNativeSubtitleSelected(track: ordinal)
         }
-        return nil
+        guard loadGeneration == gen, !Task.isCancelled else { return .superseded }
+        return .succeeded
     }
 
     private func elapsedMs(since start: DispatchTime) -> Int {

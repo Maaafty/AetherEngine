@@ -10,7 +10,19 @@ the public-API contract.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **Hosts can check for a pending audio switch.** `isAudioTrackSwitching` reports an active
+  selection task or a track choice waiting for a session reload.
+
+### Fixed
+
+- **Changing dynamic range no longer reopens a Blu-ray folder by its placeholder URL.**
+  The rebuild reuses the probed source. If the preliminary probe fails, the current item
+  stays available. A superseded reload no longer restores its settings over a new item.
+- **Track changes during a reload no longer revert to the previous selection.** The rebuild
+  honors the latest subtitle choice, including turning subtitles off in PiP or AirPlay.
+  Preparing an episode change discards pending audio picks for the outgoing episode.
 
 ## [7.61.1] - 2026-11-08
 

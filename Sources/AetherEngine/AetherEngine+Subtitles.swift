@@ -51,6 +51,7 @@ extension AetherEngine {
     public func selectSubtitleTrack(index: Int) {
         externalSubtitleIntentGeneration &+= 1
         hostExplicitSubtitleAction = true
+        recordPrimarySubtitleIntentDuringRebuild(.track(index))
         selectSubtitleTrack(index: index, startAt: sourceTime)
         // Sodalite#156: while the picture is off this device the RENDITION is the display, so a pick
         // has to reach it. Selecting a track alone never did: the rendition only ever moved through
@@ -174,7 +175,8 @@ extension AetherEngine {
     /// index is published via `activeSubtitleTrackIndex`. Independent of `prepareNativeSubtitles`. (#73)
     func applyPreferredSubtitleSelection(startAnchor: Double?, sourceDuration: Double?) {
         guard loadedOptions.initialSubtitleTrackID != nil || !loadedOptions.preferredSubtitleLanguages.isEmpty,
-              !isSubtitleActive, !hostExplicitSubtitleAction else { return }
+              !isSubtitleActive, !hostExplicitSubtitleAction,
+              primarySubtitleIntentDuringRebuild == nil else { return }
         guard let index = Self.resolveInitialSubtitleIndex(
             tracks: subtitleTracks,
             initialTrackID: loadedOptions.initialSubtitleTrackID,
@@ -200,6 +202,7 @@ extension AetherEngine {
     /// packet store. External ids (#88) route onto the secondary sidecar decode.
     public func selectSecondarySubtitleTrack(index: Int) {
         externalSubtitleIntentGeneration &+= 1
+        recordSecondarySubtitleIntentDuringRebuild(.track(index))
         selectSecondarySubtitleTrack(index: index, startAt: sourceTime)
     }
 
@@ -1660,6 +1663,7 @@ extension AetherEngine {
     public func selectSidecarSubtitle(url: URL, httpHeaders: [String: String]? = nil) {
         externalSubtitleIntentGeneration &+= 1
         hostExplicitSubtitleAction = true
+        recordPrimarySubtitleIntentDuringRebuild(.sidecar(url: url, httpHeaders: httpHeaders))
         startSidecarDecode(url: url, httpHeaders: httpHeaders, externalTrackID: nil)
     }
 
@@ -1758,6 +1762,7 @@ extension AetherEngine {
     public func selectSecondarySidecarSubtitle(url: URL, httpHeaders: [String: String]? = nil) {
         externalSubtitleIntentGeneration &+= 1
         hostExplicitSubtitleAction = true
+        recordSecondarySubtitleIntentDuringRebuild(.sidecar(url: url, httpHeaders: httpHeaders))
         cancelSidecarTask(channel: .secondary)
         clearSubtitleDrainTarget(channel: .secondary, reason: .secondarySidecarSelected)   // #112 rework
         startSecondarySidecarDecode(url: url, httpHeaders: httpHeaders)
@@ -1894,6 +1899,12 @@ extension AetherEngine {
     public func clearSubtitle() {
         externalSubtitleIntentGeneration &+= 1
         hostExplicitSubtitleAction = true
+        recordPrimarySubtitleIntentDuringRebuild(.cleared)
+        if !sessionPreservingReloadInFlight {
+            // 非重建期间（含拆前预探测挂起期间）显式关闭字幕时同步清除原生重放序号，
+            // 避免随后进入拆管线快照时将已关闭的 PiP/AirPlay 原生字幕轨误重放。
+            nativeSubtitleReapplyOrdinal = nil
+        }
         // AE#359: subtitles off ends the rendition poll. The renditions themselves stay listed, only
         // the fetching stops, so re-selecting the track starts fresh from the current window.
         liveSubtitleFetchTask?.cancel()
@@ -1966,6 +1977,7 @@ extension AetherEngine {
     public func clearSecondarySubtitle() {
         externalSubtitleIntentGeneration &+= 1
         hostExplicitSubtitleAction = true
+        recordSecondarySubtitleIntentDuringRebuild(.cleared)
         clearSecondarySubtitleContent()
         setSecondarySubtitleIdentity()
     }
@@ -2641,10 +2653,15 @@ extension AetherEngine {
         // documented rendering call; landing mid-reload the active track is transiently nil and
         // this call would be misread as a deselect. Latch the newest request instead;
         // restoreSubtitleSelection applies it once the reload has re-established the selection.
-        if sessionPreservingReloadInFlight {
+        if sessionPreservingReloadInFlight && !isApplyingRebuildSubtitleRestore {
             pendingNativeRenderingRequest = active
             return
         }
+        applyNativeSubtitleRenderingNow(active)
+    }
+
+    /// 立即向原生播放器提交或取消当前激活字幕对应的原生渲染轨（供正常播放及重载收尾共同调用）。
+    func applyNativeSubtitleRenderingNow(_ active: Bool) {
         guard active, let activeIdx = activeSubtitleTrackIndex,
               let ordinal = Self.nativeSubtitleOrdinal(forActiveTrack: activeIdx, in: nativeSubtitleTrackTable)
         else {
@@ -2714,30 +2731,74 @@ extension AetherEngine {
         var anchor = max(0, resumeAnchor ?? 0)
         if duration > 0 { anchor = min(anchor, duration) }
         let startAt = anchor > 0 ? anchor : sourceTime
-        switch Self.subtitleSelectionRestoreAction(
-            previousActiveIndex: carryover.activeSubtitleTrackIndex,
-            previousSidecarURL: carryover.primarySidecarURL,
-            hostHadExplicitAction: carryover.hostExplicitSubtitleAction,
-            postLoadActiveIndex: activeSubtitleTrackIndex,
-            postLoadSubtitleActive: isSubtitleActive
-        ) {
-        case .reselect(let index):
-            selectSubtitleTrack(index: index, startAt: startAt)
-        case .sidecar(let url):
-            startSidecarDecode(url: url, httpHeaders: nil, externalTrackID: nil)
-        case .clear:
-            clearSubtitle()
-        case .none:
-            break
+
+        // 重载期间用户如果主动关闭或切换了字幕，优先落实最新意图，不再用旧快照盖回。
+        let primaryIntent = primarySubtitleIntentDuringRebuild
+        primarySubtitleIntentDuringRebuild = nil
+        let secondaryIntent = secondarySubtitleIntentDuringRebuild
+        secondarySubtitleIntentDuringRebuild = nil
+        isApplyingRebuildSubtitleRestore = true
+        defer { isApplyingRebuildSubtitleRestore = false }
+
+        if let primaryIntent {
+            hostExplicitSubtitleAction = true
+            switch primaryIntent {
+            case .cleared:
+                if isSubtitleActive || activeSubtitleTrackIndex != nil || loadedSidecarURL != nil {
+                    clearSubtitle()
+                }
+            case .track(let index):
+                selectSubtitleTrack(index: index, startAt: startAt)
+            case .sidecar(let url, let headers):
+                startSidecarDecode(url: url, httpHeaders: headers, externalTrackID: nil)
+            }
+        } else {
+            switch Self.subtitleSelectionRestoreAction(
+                previousActiveIndex: carryover.activeSubtitleTrackIndex,
+                previousSidecarURL: carryover.primarySidecarURL,
+                hostHadExplicitAction: carryover.hostExplicitSubtitleAction,
+                postLoadActiveIndex: activeSubtitleTrackIndex,
+                postLoadSubtitleActive: isSubtitleActive
+            ) {
+            case .reselect(let index):
+                selectSubtitleTrack(index: index, startAt: startAt)
+            case .sidecar(let url):
+                startSidecarDecode(url: url, httpHeaders: nil, externalTrackID: nil)
+            case .clear:
+                clearSubtitle()
+            case .none:
+                break
+            }
         }
-        if let secondary = carryover.secondaryTrackIndex {
+
+        if let secondaryIntent {
+            hostExplicitSubtitleAction = true
+            switch secondaryIntent {
+            case .cleared:
+                if isSecondarySubtitleActive || activeSecondaryExternalSubtitleTrackID != nil
+                    || activeSecondaryEmbeddedSubtitleStreamIndex >= 0 || loadedSecondarySidecarURL != nil {
+                    clearSecondarySubtitle()
+                }
+            case .track(let index):
+                selectSecondarySubtitleTrack(index: index, startAt: startAt)
+            case .sidecar(let url, let headers):
+                selectSecondarySidecarSubtitle(url: url, httpHeaders: headers)
+            }
+        } else if let secondary = carryover.secondaryTrackIndex {
             selectSecondarySubtitleTrack(index: secondary, startAt: startAt)
         } else if let url = carryover.secondarySidecarURL {
             selectSecondarySidecarSubtitle(url: url)
         }
+
         if let pending = pendingNativeRenderingRequest {
             pendingNativeRenderingRequest = nil
             setNativeSubtitleRendering(pending)
+        } else if case .cleared = primaryIntent {
+            // 重载期间已显式关闭主字幕，不再重放重载前的原生字幕轨。
+            setNativeSubtitleSelected(track: nil)
+        } else if primaryIntent != nil {
+            // 重载期间主动换了内嵌/外挂字幕：按当前原生渲染开关立即提交最新映射（无原生轨则自动关闭旧轨）。
+            applyNativeSubtitleRenderingNow(nativeSubtitleRenderingRequested)
         } else if let ordinal = Self.nativeOrdinalToReplay(
             previousOrdinal: carryover.nativeReapplyOrdinal,
             matchesActiveTrack: carryover.reapplyOrdinalMatchesActiveTrack,

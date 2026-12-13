@@ -28,8 +28,9 @@ struct Issue227EveryRebuildHoldsTheEdgeTests {
     @Test("the shared rebuild funnel raises the hold, so the audio and disc-title picks inherit it")
     func reloadWithAudioOverrideHoldsTheEdge() throws {
         let text = try engineSource("AetherEngine+Loading.swift")
-        let body = try #require(text.range(of: "func reloadWithAudioOverride(").map { text[$0.lowerBound...] })
-        let head = String(body.prefix(4000))
+        let body = try #require(text.range(of: "func reloadWithAudioOverrideOutcome(").map { text[$0.upperBound...] })
+        let teardown = try #require(body.range(of: "stopInternal("))
+        let head = body[..<teardown.lowerBound]
         #expect(head.contains("sessionPreservingReloadInFlight = true"))
         #expect(head.contains("reconcileExternalPlaybackAfterReload()"))
     }

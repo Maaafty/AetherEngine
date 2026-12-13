@@ -46,6 +46,31 @@ enum SubtitleSelectionRestoreAction: Equatable {
     case clear
 }
 
+/// 保持会话的原地重载期间，用户发出的最新字幕操作意图。
+/// 收尾恢复时优先落实这里的最新意图，不再用重载前的旧快照覆盖。
+enum RebuildSubtitleIntent: Equatable {
+    case cleared
+    case track(Int)
+    case sidecar(url: URL, httpHeaders: [String: String]?)
+}
+
+/// `reloadWithAudioOverride` 收尾时的主字幕恢复决策。
+enum RebuildPrimarySubtitleAction: Equatable {
+    case none
+    case clear
+    /// `preservesImageCues` 仅在用户重载期间未改动字幕、沿用旧快照恢复内嵌轨时为 `true`。
+    case selectTrack(Int, preservesImageCues: Bool)
+    case selectSidecar(url: URL, httpHeaders: [String: String]?)
+}
+
+/// `reloadWithAudioOverride` 收尾时的副字幕恢复决策。
+enum RebuildSecondarySubtitleAction: Equatable {
+    case none
+    case clear
+    case selectTrack(Int)
+    case selectSidecar(url: URL, httpHeaders: [String: String]?)
+}
+
 extension AetherEngine {
     /// Pure restore decision for the primary subtitle channel after a session-preserving reload.
     nonisolated static func subtitleSelectionRestoreAction(
@@ -62,6 +87,66 @@ extension AetherEngine {
         // Nothing was active before the reload. An explicit OFF must win over a reload
         // auto-pick (defense in depth; the seeded authority flag already suppresses it).
         if hostHadExplicitAction && postLoadSubtitleActive { return .clear }
+        return .none
+    }
+
+    /// 结合重载前主字幕快照与重载期间用户的最新意图，计算 `reloadWithAudioOverride` 收尾动作。
+    nonisolated static func resolveRebuildPrimarySubtitleAction(
+        snapshotSidecarURL: URL?,
+        snapshotActiveTrackID: Int?,
+        snapshotExternalTrackExists: Bool,
+        snapshotEmbeddedStreamIndex: Int32,
+        intentDuringRebuild: RebuildSubtitleIntent?
+    ) -> RebuildPrimarySubtitleAction {
+        if let intent = intentDuringRebuild {
+            switch intent {
+            case .cleared:
+                return .clear
+            case .track(let index):
+                return .selectTrack(index, preservesImageCues: false)
+            case .sidecar(let url, let headers):
+                return .selectSidecar(url: url, httpHeaders: headers)
+            }
+        }
+        if let sidecar = snapshotSidecarURL {
+            if let active = snapshotActiveTrackID, snapshotExternalTrackExists {
+                return .selectTrack(active, preservesImageCues: false)
+            }
+            return .selectSidecar(url: sidecar, httpHeaders: nil)
+        }
+        if snapshotEmbeddedStreamIndex >= 0 {
+            return .selectTrack(Int(snapshotEmbeddedStreamIndex), preservesImageCues: true)
+        }
+        return .none
+    }
+
+    /// 结合重载前副字幕快照与重载期间用户的最新意图，计算 `reloadWithAudioOverride` 收尾动作。
+    nonisolated static func resolveRebuildSecondarySubtitleAction(
+        snapshotExternalID: Int?,
+        snapshotExternalTrackExists: Bool,
+        snapshotSidecarURL: URL?,
+        snapshotEmbeddedIndex: Int32,
+        intentDuringRebuild: RebuildSubtitleIntent?
+    ) -> RebuildSecondarySubtitleAction {
+        if let intent = intentDuringRebuild {
+            switch intent {
+            case .cleared:
+                return .clear
+            case .track(let index):
+                return .selectTrack(index)
+            case .sidecar(let url, let headers):
+                return .selectSidecar(url: url, httpHeaders: headers)
+            }
+        }
+        if let sidecar = snapshotSidecarURL {
+            if let externalID = snapshotExternalID, snapshotExternalTrackExists {
+                return .selectTrack(externalID)
+            }
+            return .selectSidecar(url: sidecar, httpHeaders: nil)
+        }
+        if snapshotEmbeddedIndex >= 0 {
+            return .selectTrack(Int(snapshotEmbeddedIndex))
+        }
         return .none
     }
 

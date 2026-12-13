@@ -798,22 +798,33 @@ public final class Demuxer: @unchecked Sendable {
     /// on forward-only readers (38ad60b). AetherEngine#36: DiscReader adapts
     /// DVD/BD ISOs to VOB/MPEGTS concat streams unless the reader opts out via
     /// `discImageProbeEnabled`.
-    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil, discCacheKey: String? = nil) throws {
-        if isCloseRequested { throw DemuxerError.openFailed(code: -1) }
+    func open(reader: IOReader, formatHint: String? = nil, profile: DemuxerOpenProfile = .playback, isLive: Bool = false, selectTitleID: Int? = nil, discCacheKey: String? = nil, ownsReader: Bool = false) throws {
+        if isCloseRequested {
+            if ownsReader { reader.close() }
+            throw DemuxerError.openFailed(code: -1)
+        }
+        if ownsReader {
+            adoptOwnedSourceReader(reader)
+        }
         self.openProfile = profile
         beginOpenTiming()
         self.auditSource = nil
-        if reader.discImageProbeEnabled,
-           let discInfo = try DiscReader.wrap(reader, selectTitleID: selectTitleID, cacheKey: discCacheKey) {
-            adoptDiscInfo(discInfo)
-            let bridge = CustomIOReaderBridge(reader: discInfo.reader, preservesSourcePosition: isLive)
-            let inputFormat = av_find_input_format(discInfo.formatHint)
+        do {
+            if reader.discImageProbeEnabled,
+               let discInfo = try DiscReader.wrap(reader, selectTitleID: selectTitleID, cacheKey: discCacheKey) {
+                adoptDiscInfo(discInfo)
+                let bridge = CustomIOReaderBridge(reader: discInfo.reader, preservesSourcePosition: isLive)
+                let inputFormat = av_find_input_format(discInfo.formatHint)
+                try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive)
+                return
+            }
+            let bridge = CustomIOReaderBridge(reader: reader, preservesSourcePosition: isLive)
+            let inputFormat: UnsafePointer<AVInputFormat>? = formatHint.flatMap { av_find_input_format($0) }
             try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive)
-            return
+        } catch {
+            if ownsReader { releaseOwnedSourceReader() }
+            throw error
         }
-        let bridge = CustomIOReaderBridge(reader: reader, preservesSourcePosition: isLive)
-        let inputFormat: UnsafePointer<AVInputFormat>? = formatHint.flatMap { av_find_input_format($0) }
-        try openWithProvider(bridge, inputFormat: inputFormat, isLive: isLive)
     }
 
     /// A remote disc image (ISO 9660 / UDF / BDMV) by URL extension, or an extensionless URL this

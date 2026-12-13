@@ -202,6 +202,20 @@ extension AetherEngine {
         // `load`, but the custom-source branch reaches `reloadWithAudioOverride`, which reads
         // `loadedOptions` field by field at reload time and never takes a struct. One write covers
         // both, and the didSet's route recompute cannot move (`nativeRemoteHLS` is refused above).
+        let previousOptions = loadedOptions
+        let generationBeforeReload = loadGeneration
+        let refreshesDisplayFormat = SessionOptionCorrection.refreshesDisplayFormat(
+            from: previousOptions, to: proposed)
+        let reloadContext = OptionCorrectionReloadRequest(
+            refreshesDisplayFormat: refreshesDisplayFormat,
+            preservesSessionOnProbeFailure: true
+        )
+        pendingOptionCorrectionReload = reloadContext
+        defer {
+            if pendingOptionCorrectionReload === reloadContext {
+                pendingOptionCorrectionReload = nil
+            }
+        }
         applySessionOptionCorrection(proposed)
         // AE#560: a reload re-opens the source, which can come back with different codecs or a
         // different program, so the recording ends as a source reset rather than as a session end.
@@ -213,7 +227,18 @@ extension AetherEngine {
         // all four finished the recording and wrote `recordingState = .ended` while the session
         // played on, saying nothing. Nothing between this line and the rebuild can refuse.
         endRecordingIfRunning(reason: .sourceReset)
-        try await reloadAtCurrentPosition()
+        do {
+            try await reloadAtCurrentPosition()
+        } catch {
+            // 仅当当前世代仍精确属于本轮重载（未拆管线时为拆前世代，拆过管线时为自己那次拆管线世代）时才回滚旧配置：
+            // - 被新集 load() 或 stop() 取代时 loadGeneration 已递增，绝不把旧集配置盖回新会话；
+            // - 单独取消且旧会话仍存活时 loadGeneration 未变，必须回滚未生效的拟用档位。
+            let expectedGeneration = reloadContext.ownedTeardownGeneration ?? generationBeforeReload
+            if loadGeneration == expectedGeneration {
+                applySessionOptionCorrection(previousOptions)
+            }
+            throw error
+        }
         return SessionOptionCorrectionOutcome(
             applied: applied, sessionOwned: sessionOwned, rebuilt: true)
     }
@@ -452,6 +477,21 @@ enum SessionOptionCorrection {
         guard isCustomSource, !current.upscalesLowResolutionVideo, proposed.upscalesLowResolutionVideo
         else { return nil }
         return .upscaleRouteNeedsFreshLoad
+    }
+
+    /// 判断本次选项修正是否会影响输出动态范围或显示模式匹配（如杜比视界与 HDR10 基础层互切）。
+    /// 为 `true` 时，自定义源（如 BDMV 目录原盘）原地重载需要重新计算 `videoFormat` 并刷新显示匹配，
+    /// 不走普通换音轨的“沿用旧显示格式”快路。
+    static func refreshesDisplayFormat(from current: LoadOptions, to proposed: LoadOptions) -> Bool {
+        proposed.dolbyVisionHandling != current.dolbyVisionHandling
+            || proposed.keepDvh1TagWithoutDV != current.keepDvh1TagWithoutDV
+            || proposed.forceDolbyVisionOnNonDVDisplay != current.forceDolbyVisionOnNonDVDisplay
+            || proposed.matchContentEnabled != current.matchContentEnabled
+            || proposed.panelIsInHDRMode != current.panelIsInHDRMode
+            || proposed.panelPresentsDolbyVision != current.panelPresentsDolbyVision
+            || proposed.omitCriteriaColorExtensions != current.omitCriteriaColorExtensions
+            || proposed.suppressDisplayCriteria != current.suppressDisplayCriteria
+            || proposed.displayCriteriaOwner != current.displayCriteriaOwner
     }
 
     /// Every field the proposal changed, for the log line. Reflection is right here and wrong
