@@ -241,7 +241,7 @@ public enum DolbyVisionRecordAudit {
     static func probeEnhancementLayerType(
         demuxer: Demuxer, streamIndex: Int32, packetBudget: Int = auditPacketBudget,
         byteBudget: Int64 = Int64(walkByteBudget)
-    ) -> String? {
+    ) throws -> String? {
         guard let stream = demuxer.stream(at: streamIndex) else { return nil }
         let codecpar = stream.pointee.codecpar
         let framing = A53SEIParser.nalFraming(
@@ -257,7 +257,14 @@ public enum DolbyVisionRecordAudit {
         while walked < packetBudget {
             guard !walkExhausted(packetsRead: packetsRead, bytesRead: bytesRead, packetBudget: packetBudget)
             else { return nil }
-            guard let packet = (try? demuxer.readPacket()) ?? nil else { return nil }
+            let packet: UnsafeMutablePointer<AVPacket>
+            do {
+                guard let next = try demuxer.readPacket() else { return nil }
+                packet = next
+            } catch where demuxer.inputByteBudgetExhausted {
+                // The probe's own ceiling is a normal stop, not an origin failure.
+                return nil
+            }
             defer {
                 av_packet_unref(packet)
                 av_packet_free_safe(packet)

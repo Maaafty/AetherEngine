@@ -70,15 +70,17 @@ public struct ExternalSubtitleTrack: Sendable, Equatable {
     }
 
     func makeTrackInfo(id: Int, fallbackNumber: Int) -> TrackInfo {
+        let trimmedTitle = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let declaredTitle = trimmedTitle?.isEmpty == false ? trimmedTitle : nil
         let resolvedName: String
-        if let name, !name.isEmpty {
-            resolvedName = name
+        if let declaredTitle {
+            resolvedName = declaredTitle
         } else if let language, let localized = Locale.current.localizedString(forIdentifier: language) {
             resolvedName = localized
         } else {
             resolvedName = "External \(fallbackNumber)"
         }
-        return TrackInfo(id: id, name: resolvedName,
+        return TrackInfo(id: id, name: resolvedName, title: declaredTitle,
                          codec: Self.codecName(url: url, formatHint: formatHint),
                          language: language, channels: 0, isDefault: isDefault,
                          isForced: isForced, isHearingImpaired: isHearingImpaired,

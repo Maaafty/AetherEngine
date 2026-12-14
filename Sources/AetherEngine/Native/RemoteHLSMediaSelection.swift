@@ -142,9 +142,11 @@ enum RemoteHLSMediaSelection {
                                    skippingNames: Set<String> = []) -> [TrackInfo] {
         options.enumerated().compactMap { i, option in
             guard !skippingNames.contains(injectionKey(option)) else { return nil }
+            let declaredTitle = option.displayName.isEmpty ? nil : option.displayName
             return TrackInfo(
                 id: subtitleTrackIDBase + i,
-                name: option.displayName.isEmpty ? "Subtitle \(i + 1)" : option.displayName,
+                name: declaredTitle ?? "Subtitle \(i + 1)",
+                title: declaredTitle,
                 codec: "webvtt",
                 language: option.extendedLanguageTag,
                 isDefault: option.isDefault,

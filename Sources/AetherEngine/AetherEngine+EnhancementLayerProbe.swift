@@ -20,7 +20,7 @@ extension AetherEngine {
     /// - Parameters:
     ///   - url: Media source.
     ///   - options: Only `httpHeaders` is read.
-    /// - Throws: Open errors.
+    /// - Throws: Open or packet read errors. Reaching the probe budget is not an error.
     public nonisolated static func probeDolbyVisionEnhancementLayer(
         url: URL,
         options: LoadOptions = .init()
@@ -34,7 +34,7 @@ extension AetherEngine {
             profile: .dolbyVisionRecordAuditDemuxer(callerProbesize: nil, callerMaxAnalyzeDuration: nil))
         let videoIdx = demuxer.videoStreamIndex
         guard videoIdx >= 0 else { return nil }
-        return DolbyVisionRecordAudit.probeEnhancementLayerType(demuxer: demuxer, streamIndex: videoIdx)
+        return try DolbyVisionRecordAudit.probeEnhancementLayerType(demuxer: demuxer, streamIndex: videoIdx)
             .flatMap(DolbyVisionEnhancementLayer.init(rawValue:))
     }
 }

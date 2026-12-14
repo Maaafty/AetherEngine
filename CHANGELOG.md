@@ -18,8 +18,17 @@ the public-API contract.
   `LoadOptions.forwardBufferLimit` supplies a runtime segment ceiling evaluated by both
   loopback HLS and software VOD producers when admitting new speculative reads, leaving
   already-buffered segments and packets intact.
+- **Tracks expose their raw declared title separately from synthesized fallback names.**
+  `TrackInfo.title` carries the container or sidecar title when present and `nil` otherwise.
+- **Native mounts accept a host-configured readiness timeout.** `LoadOptions.readinessTimeoutSeconds`
+  arms the native AVPlayer readiness deadline on loopback mounts and overrides the remote HLS
+  default when positive.
 
 ### Fixed
+
+- **A failed Dolby Vision packet read no longer looks like an absent enhancement layer.**
+  The standalone probe throws on read errors so hosts can retry. Its own byte and packet
+  ceilings still return no match, and playback route selection remains best effort.
 
 - **Changing dynamic range no longer reopens a Blu-ray folder by its placeholder URL.**
   The rebuild reuses the probed source. If the preliminary probe fails, the current item

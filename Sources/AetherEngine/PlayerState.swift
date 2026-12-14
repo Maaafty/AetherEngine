@@ -1054,6 +1054,11 @@ public struct LoadOptions: Sendable, Equatable {
     /// waypoint; the host resumes later with `play()`. Same declared-vs-real family as #122/#123 (#124).
     public var autoplay: Bool = true
 
+    /// Optional readiness ceiling in seconds for native AVPlayer mounts that stay in `.loading`
+    /// without reaching `readyToPlay` or publishing an error. `nil` (default) leaves the loopback
+    /// route unbounded and keeps `RemoteHLSReadinessDeadline.defaultBudgetSeconds` on remote HLS.
+    public var readinessTimeoutSeconds: Double? = nil
+
     /// AE#464: audio presentation offset for this session, in seconds. Positive presents audio
     /// LATER relative to video, negative earlier. Default 0.
     ///
@@ -1456,6 +1461,9 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
     /// nil when the container does not assign a positive stream ID.
     public let streamID: Int?
     public let name: String
+    /// Raw non-empty track title declared by the container or sidecar, or `nil` when absent.
+    /// Unlike `name`, this never contains synthesized `"Track N (codec)"` or `"LANG (codec)"` fallbacks.
+    public let title: String?
     /// Lower-case libavcodec name (e.g. "aac", "ac3", "subrip").
     public let codec: String
     public let language: String?
@@ -1509,7 +1517,7 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
     /// nil when undeclared. This is where DTS:X and TrueHD Atmos show up; `isAtmos` covers E-AC-3 JOC only.
     public let profile: String?
 
-    public init(id: Int, streamID: Int? = nil, name: String, codec: String, language: String?, channels: Int = 0, bitrate: Int64 = 0, isDefault: Bool, isForced: Bool = false, isHearingImpaired: Bool = false, isCommentary: Bool = false, isVisualImpaired: Bool = false, isAtmos: Bool = false, assHeader: String? = nil, isExternal: Bool = false, isNativelyRenderedSubtitle: Bool = false, sampleRate: Int = 0, bitsPerSample: Int = 0, sampleFormat: String? = nil, channelLayout: String? = nil, profile: String? = nil, isDTSX: Bool = false) {
+    public init(id: Int, streamID: Int? = nil, name: String, title: String? = nil, codec: String, language: String?, channels: Int = 0, bitrate: Int64 = 0, isDefault: Bool, isForced: Bool = false, isHearingImpaired: Bool = false, isCommentary: Bool = false, isVisualImpaired: Bool = false, isAtmos: Bool = false, assHeader: String? = nil, isExternal: Bool = false, isNativelyRenderedSubtitle: Bool = false, sampleRate: Int = 0, bitsPerSample: Int = 0, sampleFormat: String? = nil, channelLayout: String? = nil, profile: String? = nil, isDTSX: Bool = false) {
         self.sampleRate = sampleRate
         self.bitsPerSample = bitsPerSample
         self.sampleFormat = sampleFormat
@@ -1518,6 +1526,7 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
         self.id = id
         self.streamID = streamID
         self.name = name
+        self.title = title
         self.codec = codec
         self.language = language
         self.channels = channels

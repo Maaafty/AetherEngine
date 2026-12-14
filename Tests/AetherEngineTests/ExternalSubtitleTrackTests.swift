@@ -45,6 +45,7 @@ struct ExternalSubtitleTrackTests {
         #expect(info.id == 100_000)
         #expect(info.isExternal)
         #expect(info.name == "German (SDH)")
+        #expect(info.title == "German (SDH)")
         #expect(info.language == "de")
         #expect(info.isHearingImpaired)
         #expect(!info.isForced)
@@ -56,7 +57,9 @@ struct ExternalSubtitleTrackTests {
         let langOnly = ExternalSubtitleTrack(url: URL(string: "https://s/x.srt")!, language: "de")
         // Locale-dependent human name; assert it resolved to SOMETHING non-generic.
         #expect(langOnly.makeTrackInfo(id: 100_001, fallbackNumber: 2).name != "External 2")
+        #expect(langOnly.makeTrackInfo(id: 100_001, fallbackNumber: 2).title == nil)
         let bare = ExternalSubtitleTrack(url: URL(string: "https://s/x.srt")!)
         #expect(bare.makeTrackInfo(id: 100_002, fallbackNumber: 3).name == "External 3")
+        #expect(bare.makeTrackInfo(id: 100_002, fallbackNumber: 3).title == nil)
     }
 }

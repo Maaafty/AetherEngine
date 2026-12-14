@@ -38,9 +38,11 @@ extension AetherEngine {
         guard !renditions.isEmpty else { return }
         liveSubtitleRenditions = renditions
         for (ordinal, rendition) in renditions.enumerated() {
+            let declaredTitle = rendition.name.isEmpty ? nil : rendition.name
             subtitleTracks.append(TrackInfo(
                 id: Self.liveSubtitleRenditionTrackIDBase + ordinal,
-                name: rendition.name.isEmpty ? (rendition.language ?? "Subtitles") : rendition.name,
+                name: declaredTitle ?? rendition.language ?? "Subtitles",
+                title: declaredTitle,
                 codec: "webvtt",
                 language: rendition.language,
                 isDefault: rendition.isDefault,

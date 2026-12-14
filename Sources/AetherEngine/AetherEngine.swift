@@ -5978,7 +5978,8 @@ public final class AetherEngine: ObservableObject {
             airPlayVideoReceiver: airPlayVideoReceiver) == nil {
             let vIdx = probe.videoStreamIndex
             elType = await BlockingWork.detached(priority: .userInitiated) { [probe] in
-                let result = DolbyVisionRecordAudit.probeEnhancementLayerType(demuxer: probe, streamIndex: vIdx)
+                // Routing is best effort. Always rewind even when reading the enhancement layer failed.
+                let result = try? DolbyVisionRecordAudit.probeEnhancementLayerType(demuxer: probe, streamIndex: vIdx)
                 // The session reuses this demuxer, so a type read from a position that cannot be
                 // restored is worth nothing: a seek that stalls leaves the type unknown, and the
                 // route is not taken.

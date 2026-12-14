@@ -649,7 +649,8 @@ extension AetherEngine {
                       // #334: the ceiling on silence this path never had. AVPlayer's "gave up" covers an
                       // origin that stops answering; it does not cover one that answers everything while
                       // AVFoundation builds no track, where nothing terminal is ever published.
-                      readinessDeadline: RemoteHLSReadinessDeadline.defaultBudgetSeconds,
+                      readinessDeadline: options.readinessTimeoutSeconds.flatMap { $0 > 0 ? $0 : nil }
+                          ?? RemoteHLSReadinessDeadline.defaultBudgetSeconds,
                       // No probe lists this route's audio, so the item's own tracks are the list.
                       readsBackAudioTracks: true))
 
@@ -1934,6 +1935,7 @@ extension AetherEngine {
                       isLive: isLive,
                       // AE#440: the join tail, opt-in. The host itself gates this on `isLive`.
                       liveJoinStartsImmediately: loadedOptions.liveJoinStartsImmediately,
+                      readinessDeadline: loadedOptions.readinessTimeoutSeconds.flatMap { $0 > 0 ? $0 : nil },
                       // AE#520: the session knows whether the bitstream it stream-copied carries JOC;
                       // the HDMI route cannot, because Atmos passthrough and a stereo LPCM route
                       // report the same two channels.

@@ -2173,9 +2173,11 @@ public final class Demuxer: @unchecked Sendable {
             streamID: stream.pointee.id,
             discLanguages: discStreamLanguages
         )
-        let title = metadataValue(stream.pointee.metadata, key: "title")
+        let rawTitle = metadataValue(stream.pointee.metadata, key: "title")?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle?.isEmpty == false ? rawTitle : nil
         let name: String
-        if let title = title, !title.isEmpty {
+        if let title {
             name = title
         } else if let lang = language {
             name = "\(lang.uppercased()) (\(codecName))"
@@ -2217,6 +2219,7 @@ public final class Demuxer: @unchecked Sendable {
             id: index,
             streamID: containerStreamID,
             name: name,
+            title: title,
             codec: codecName,
             language: language,
             channels: channels,

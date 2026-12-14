@@ -16,12 +16,16 @@ struct DolbyVisionRecordAuditInputBudgetTests {
         private let base: FileIOReader
         private let lock = NSLock()
         private var total: Int64 = 0
+        private var disconnected = false
+
+        func disconnect() { lock.withLock { disconnected = true } }
 
         init(_ base: FileIOReader) { self.base = base }
 
         var bytesRead: Int64 { lock.lock(); defer { lock.unlock() }; return total }
 
         func read(_ buffer: UnsafeMutablePointer<UInt8>?, size: Int32) -> Int32 {
+            if lock.withLock({ disconnected }) { return -EIO }
             let n = base.read(buffer, size: size)
             if n > 0 { lock.lock(); total += Int64(n); lock.unlock() }
             return n
@@ -37,6 +41,31 @@ struct DolbyVisionRecordAuditInputBudgetTests {
             try demuxer.open(reader: reader, profile: profile)
         } else {
             try demuxer.open(url: url, profile: profile)
+        }
+    }
+
+    @Test("An enhancement-layer probe distinguishes a disconnected reader from its own input cap",
+          arguments: [false, true])
+    func enhancementLayerRead(disconnect: Bool) throws {
+        let data = try TailHeavyMatroska.make(foreignBytes: Self.junkBytes, junkTail: true)
+        try ProbeTestFixtures.withFile(data) { url in
+            let reader = CountingReader(try #require(FileIOReader(url: url)))
+            let demuxer = Demuxer()
+            defer { demuxer.close() }
+            try open(demuxer, url, reader: reader)
+            let index = demuxer.videoStreamIndex
+            try #require(index >= 0)
+            func probe() throws -> String? {
+                try DolbyVisionRecordAudit.probeEnhancementLayerType(
+                    demuxer: demuxer, streamIndex: index, byteBudget: Self.budget)
+            }
+            if disconnect {
+                reader.disconnect()
+                #expect(throws: DemuxerError.self) { try probe() }
+            } else {
+                #expect(try probe() == nil)
+                #expect(demuxer.inputByteBudgetExhausted)
+            }
         }
     }
 
