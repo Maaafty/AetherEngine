@@ -1183,6 +1183,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         heldSourceConnection: Bool = false,
         declaredDurationSeconds: Double? = nil,
         forwardBufferSegments: Int? = nil,
+        forwardBufferLimit: (@Sendable () -> Int?)? = nil,
         sessionCacheByteBudget: Int? = nil
     ) {
         self.sourceURL = url
@@ -1253,6 +1254,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         self.companionAudioReader = companionAudioReader
         self.liveSourceAnnouncesDiscontinuities = liveSourceAnnouncesDiscontinuities
         self.forwardWindowSegments = Self.clampedForwardWindow(forwardBufferSegments)
+        self.forwardBufferLimit = forwardBufferLimit
         self.requestedSessionCacheBudgetBytes = sessionCacheByteBudget.map { max(0, $0) }
     }
 
@@ -1261,6 +1263,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// (`SegmentCache.forwardWindow`); the two MUST stay identical (a drift is exactly what stalls
     /// AVPlayer, see `SegmentCache`). From `LoadOptions.forwardBufferSegments`; nil -> historical 10.
     let forwardWindowSegments: Int
+    private let forwardBufferLimit: (@Sendable () -> Int?)?
 
     /// Session retention budget resolved in `start()`; also bounds the producer's race-ahead on disk
     /// (#207, see `PrefetchDiskBudget`). Live resolves the same budget, so the DVR history the
@@ -3809,6 +3812,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             packedSideAudioStartPts: packedSideAudioStartPts,
             packedSideAudioFallbackDurationPts: packedSideAudioFallbackDurationPts,
             bufferAheadSegments: forwardWindowSegments,
+            bufferAheadLimit: forwardBufferLimit,
             prefetchDiskBudgetBytes: retentionBudgetBytes,
             // AE#222: nil until a pump proved this source cuts its first segment before any audio packet
             // arrives; from then on every producer of the session muxes moov from this frame.

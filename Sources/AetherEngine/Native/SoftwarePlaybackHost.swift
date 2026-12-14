@@ -1229,6 +1229,7 @@ final class SoftwarePlaybackHost {
         dvrWindowSeconds: Double? = nil,
         dvrRetention: SoftwareDVRRetentionOptions? = nil,
         forwardBufferSegments: Int? = nil,
+        forwardBufferLimit: (@Sendable () -> Int?)? = nil,
         packetCacheStorage: SoftwarePacketCacheStorage = .automatic,
         sessionCacheByteBudget: Int? = nil
     ) async throws {
@@ -1669,6 +1670,15 @@ final class SoftwarePlaybackHost {
             let initialSourceClock = initialClockTime.seconds
             let videoReorderDepth = Self.presentationReorderDepth(codecID: vCodecID)
             let anchorsOnLastKeyframe = snapsSeeksToKeyframes
+            let forwardSecondsLimit: (@Sendable () -> Double?)?
+            if let forwardBufferLimit {
+                forwardSecondsLimit = {
+                    guard let limitSegments = forwardBufferLimit() else { return nil }
+                    return Double(HLSVideoEngine.clampedForwardWindow(limitSegments)) * 4
+                }
+            } else {
+                forwardSecondsLimit = nil
+            }
             let cacheResult = await BlockingWork.detached(priority: .utility) { () throws -> (SoftwarePacketReadAhead, RetentionClaims.Claim?)? in
                 let segments = HLSVideoEngine.clampedForwardWindow(forwardBufferSegments)
                 guard let (fifo, bytes, claim) = try Self.makePacketStore(
@@ -1679,7 +1689,8 @@ final class SoftwarePlaybackHost {
                     forwardSeconds: Double(segments) * 4,
                     initialSourceClock: initialSourceClock, fifo: fifo,
                     videoReorderDepth: videoReorderDepth, cacheTiming: cacheTiming,
-                    anchorsOnLastKeyframe: anchorsOnLastKeyframe
+                    anchorsOnLastKeyframe: anchorsOnLastKeyframe,
+                    forwardSecondsLimit: forwardSecondsLimit
                 ) { isCurrent in
                     guard let packet = try dem.readPacket(isCurrent: isCurrent) else { return nil }
                     defer { av_packet_unref(packet); av_packet_free_safe(packet) }

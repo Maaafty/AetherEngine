@@ -949,6 +949,7 @@ extension AetherEngine {
             heldSourceConnection: loadedOptions.heldSourceConnection,
             declaredDurationSeconds: loadedOptions.declaredDurationSeconds,
             forwardBufferSegments: forwardBufferSegmentsForSession(loadedOptions.forwardBufferSegments),
+            forwardBufferLimit: loadedOptions.forwardBufferLimit,
             sessionCacheByteBudget: loadedOptions.sessionCacheByteBudget
         )
         sessionCacheStatusToken &+= 1
@@ -2247,6 +2248,7 @@ extension AetherEngine {
         }
         if loadGeneration == generation { recordStartupCheckpoint(.sessionConstructed) }   // #361
         let forwardBufferSegments = loadedOptions.forwardBufferSegments
+        let forwardBufferLimit = loadedOptions.forwardBufferLimit
         let sessionCacheByteBudget = loadedOptions.sessionCacheByteBudget
         let packetCacheStorage = loadedOptions.softwarePacketCacheStorage
         let dvrRetention = loadedOptions.softwareDVRRetention
@@ -2268,6 +2270,7 @@ extension AetherEngine {
                 dvrWindowSeconds: dvrWindowSeconds,
                 dvrRetention: dvrRetention,
                 forwardBufferSegments: forwardBufferSegments,
+                forwardBufferLimit: forwardBufferLimit,
                 packetCacheStorage: packetCacheStorage,
                 sessionCacheByteBudget: sessionCacheByteBudget
             )

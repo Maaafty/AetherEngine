@@ -899,6 +899,29 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// via `HLSVideoEngine.forwardWindowSegments`. MUST equal the SegmentCache's forwardWindow so the muxer
     /// never writes past the cache's forward edge (a drift is exactly what stalls AVPlayer).
     private let bufferAheadSegments: Int
+    private let bufferAheadLimit: (@Sendable () -> Int?)?
+
+    static func effectiveBufferAheadSegments(base: Int, dynamicLimit: Int?) -> Int {
+        guard let dynamicLimit else { return base }
+        return min(base, HLSVideoEngine.clampedForwardWindow(dynamicLimit))
+    }
+
+    private func effectiveBufferAheadSegments() -> Int {
+        Self.effectiveBufferAheadSegments(base: bufferAheadSegments, dynamicLimit: bufferAheadLimit?())
+    }
+
+    static func awaitDynamicFetchHighWater(
+        cache: SegmentCache,
+        head: Int,
+        baseBufferAhead: Int,
+        dynamicLimit: (@Sendable () -> Int?)?,
+        timeout: TimeInterval = 1.0
+    ) -> (released: Bool, target: Int) {
+        let effective = effectiveBufferAheadSegments(base: baseBufferAhead, dynamicLimit: dynamicLimit?())
+        let target = head - effective
+        let released = cache.awaitFetchHighWater(reaching: target, timeout: timeout)
+        return (released, target)
+    }
 
     /// #207: byte bound for an opt-in whole-source window. The segment ceiling is only a sanity bound,
     /// so the race-ahead parks once it has filled the session retention budget (`PrefetchDiskBudget`).
@@ -1619,6 +1642,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         packedSideAudioStartPts: Int64? = nil,
         packedSideAudioFallbackDurationPts: Int64 = 0,
         bufferAheadSegments: Int = 10,
+        bufferAheadLimit: (@Sendable () -> Int?)? = nil,
         prefetchDiskBudgetBytes: Int = 0,
         audioMoovPrimeFrame: [UInt8]? = nil,
         audioMoovPrimeKnownUnobtainable: Bool = false,
@@ -1634,6 +1658,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         self.capturesAudioPrimeFrames =
             audio.map { MP4SegmentMuxer.audioNeedsParsedPacketForMoov($0.codecpar.pointee.codec_id) } ?? false
         self.bufferAheadSegments = bufferAheadSegments
+        self.bufferAheadLimit = bufferAheadLimit
         self.prefetchDiskBudgetBytes = prefetchDiskBudgetBytes
         self.demuxer = demuxer
         self.sideAudioDemuxer = sideAudioDemuxer
@@ -2056,7 +2081,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// index tuple once, then every 10 s, so a VOD wedge (cacheTarget frozen below target with no watchdog to break
     /// it) is distinguishable from healthy backpressure (cacheTarget climbing toward target). VOD only; live keeps
     /// its own watchdogs.
-    private func awaitBackpressureRelease(target: Int, head: Int, context: String,
+    private func awaitBackpressureRelease(head: Int, context: String,
                                           trickleSequential: Bool = false) -> Bool {
         // AE#850: a relaxed pump that parks is keeping up.
         if pumpQoSCurrent == QOS_CLASS_UTILITY { pumpRelaxationRate.reset() }
@@ -2084,7 +2109,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
             initialRenderedPosition: playbackPositionProvider?()
         )
         while !checkShouldStop() {
-            if cache.awaitFetchHighWater(reaching: target, timeout: 1.0) {
+            let step = Self.awaitDynamicFetchHighWater(
+                cache: cache,
+                head: head,
+                baseBufferAhead: bufferAheadSegments,
+                dynamicLimit: bufferAheadLimit,
+                timeout: 1.0
+            )
+            let target = step.target
+            if step.released {
                 retunePumpQoS()
                 if parked >= Self.backpressureWedgeLogThresholdSeconds {
                     EngineLog.emit(
@@ -2349,8 +2382,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // Live never parks on the fetch high-water (see awaitLiveWindowHeadroom); an SSAI
         // versioned-init re-alloc mid-live must not re-enter the park either.
         if initialSegmentIndex != baseIndex, !isLive {
-            let backpressureTarget = initialSegmentIndex - bufferAheadSegments
-            if !awaitBackpressureRelease(target: backpressureTarget, head: initialSegmentIndex, context: "alloc") { return nil }
+            if !awaitBackpressureRelease(head: initialSegmentIndex, context: "alloc") { return nil }
         }
         if checkShouldStop() { return nil }
 
@@ -2761,7 +2793,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // backlog exceeded bufferAheadSegments.
             if !awaitLiveWindowHeadroom(head: newIdx) { return nil }
         } else {
-            let backpressureTarget = newIdx - bufferAheadSegments
+            let backpressureTarget = newIdx - effectiveBufferAheadSegments()
             let parkSkipped = onSequentialSegmentFinalized != nil
                 && Self.sequentialParkWouldSelfDeadlock(target: backpressureTarget,
                                                         highestAdvertised: seqHighestAdvertisedIndex)
@@ -2778,7 +2810,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         category: .session
                     )
                 }
-            } else if !awaitBackpressureRelease(target: backpressureTarget, head: newIdx, context: "advance",
+            } else if !awaitBackpressureRelease(head: newIdx, context: "advance",
                                                 trickleSequential: onSequentialSegmentFinalized != nil) {
                 return nil
             }

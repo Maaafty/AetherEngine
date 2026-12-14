@@ -14,6 +14,10 @@ the public-API contract.
 
 - **Hosts can check for a pending audio switch.** `isAudioTrackSwitching` reports an active
   selection task or a track choice waiting for a session reload.
+- **Hosts can dynamically cap new VOD prefetch reads without evicting retained cache.**
+  `LoadOptions.forwardBufferLimit` supplies a runtime segment ceiling evaluated by both
+  loopback HLS and software VOD producers when admitting new speculative reads, leaving
+  already-buffered segments and packets intact.
 
 ### Fixed
 

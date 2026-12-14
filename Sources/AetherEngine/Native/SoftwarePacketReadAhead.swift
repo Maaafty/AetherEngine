@@ -60,6 +60,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
     private let audio: Stream?
     private let byteBudget: Int
     private let forwardSeconds: Double
+    private let forwardSecondsLimit: (@Sendable () -> Double?)?
+    private let forwardLimitPollInterval: TimeInterval
     /// Live forwarding keeps only reservoir timing, without seek anchors or retained coverage.
     private let forwardOnly: Bool
     /// Producer thread only. See `start()` for why this is a class the producer moves itself.
@@ -147,6 +149,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
          coverageRangeCap: Int = 4096,
          anchorsOnLastKeyframe: Bool = false,
          forwardOnly: Bool = false,
+         forwardSecondsLimit: (@Sendable () -> Double?)? = nil,
+         forwardLimitPollInterval: TimeInterval = 1.0,
          beforeConsumerOperation: (@Sendable () -> Void)? = nil,
          readSource: @escaping @Sendable (@Sendable () -> Bool) throws -> SoftwareStoredPacket?) {
         self.cacheTiming = forwardOnly ? nil : cacheTiming
@@ -156,6 +160,8 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         self.audio = audio
         self.byteBudget = max(1, byteBudget)
         self.forwardSeconds = max(1, forwardSeconds)
+        self.forwardSecondsLimit = forwardSecondsLimit
+        self.forwardLimitPollInterval = max(0.01, forwardLimitPollInterval)
         self.sourceClock = initialSourceClock
         self.fifo = fifo
         self.videoCoverage = SoftwarePacketCoverage(maximumRangeCount: coverageRangeCap)
@@ -621,7 +627,11 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
             condition.lock()
             while !closed && !resetPending && (sourceRepositioning || ended || failure != nil || shouldParkLocked()) {
                 producerParked = true
-                condition.wait()
+                if forwardSecondsLimit != nil && !sourceRepositioning && !ended && failure == nil {
+                    _ = condition.wait(until: Date(timeIntervalSinceNow: forwardLimitPollInterval))
+                } else {
+                    condition.wait()
+                }
             }
             producerParked = false
             if closed { condition.unlock(); return }
@@ -629,11 +639,12 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
             let reset = resetPending
             let reservoir = reservoirSecondsLocked()
             let waiting = waitingConsumers
+            let effectiveForward = effectiveForwardSecondsLocked()
             condition.unlock()
             // Both a packet boundary and a park wake are cheap and are points where the answer can
             // have changed. A parked producer costs nothing in any class, so nothing is lost by
             // only deciding here.
-            retuneProducerQoS(reservoir: reservoir, waiting: waiting)
+            retuneProducerQoS(reservoir: reservoir, waiting: waiting, forwardSeconds: effectiveForward)
 
             if reset {
                 operations.lock()
@@ -780,6 +791,11 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         }
     }
 
+    private func effectiveForwardSecondsLocked() -> Double {
+        guard let limit = forwardSecondsLimit?(), limit.isFinite else { return forwardSeconds }
+        return min(forwardSeconds, max(1, limit))
+    }
+
     private func shouldParkLocked() -> Bool {
         // One source record can cross the budget. A consumed active chunk cannot be deleted before
         // cursor rollover, so residency also includes bounded protected chunk slack (not an
@@ -797,8 +813,9 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         // existing there and only the disk budget still bounded the read-ahead. Measured on a
         // 10 s window: 283 packets read with clean timestamps, 1316 with a single late one, which
         // in a session is the difference between a window and the whole file.
-        if let reservoir = reservoirSecondsLocked(), reservoir >= forwardSeconds { return true }
-        return frontierLocked().map { $0 - sourceClock >= forwardSeconds } ?? false
+        let effectiveForward = effectiveForwardSecondsLocked()
+        if let reservoir = reservoirSecondsLocked(), reservoir >= effectiveForward { return true }
+        return frontierLocked().map { $0 - sourceClock >= effectiveForward } ?? false
     }
 
     private func recordFailure(_ error: Error, token: UInt64, origin: FailureOrigin) {
@@ -852,7 +869,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         return max(1, forwardSeconds * 0.25)
     }
 
-    private func retuneProducerQoS(reservoir: Double?, waiting: Int) {
+    private func retuneProducerQoS(reservoir: Double?, waiting: Int, forwardSeconds: Double) {
         let relax = Self.producerMayRelax(currentlyRelaxed: producerQoS == QOS_CLASS_UTILITY,
                                           consumersWaiting: waiting, reservoirSeconds: reservoir,
                                           forwardSeconds: forwardSeconds)
