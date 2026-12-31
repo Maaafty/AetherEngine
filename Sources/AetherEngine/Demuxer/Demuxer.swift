@@ -3534,9 +3534,9 @@ public final class Demuxer: @unchecked Sendable {
             streamID: stream.pointee.id,
             discLanguages: discStreamLanguages
         )
-        let title = metadataValue(stream.pointee.metadata, key: "title")
+        let title = TrackInfo.declaredTitle(metadataValue(stream.pointee.metadata, key: "title"))
         let name: String
-        if let title = title, !title.isEmpty {
+        if let title {
             name = title
         } else if let lang = language {
             name = "\(lang.uppercased()) (\(codecName))"
@@ -3572,7 +3572,9 @@ public final class Demuxer: @unchecked Sendable {
 
         var info = TrackInfo(
             id: index,
+            streamID: stream.pointee.id > 0 ? Int(stream.pointee.id) : nil,
             name: name,
+            title: title,
             codec: codecName,
             language: language,
             channels: channels,
@@ -3590,7 +3592,6 @@ public final class Demuxer: @unchecked Sendable {
             channelLayout: isAudio ? Self.channelLayoutDescription(&codecpar.pointee.ch_layout) : nil,
             profile: VideoStreamFormat.profileName(codecID: codecID, profile: codecpar.pointee.profile)
         )
-        if let title, !title.isEmpty { info.sourceTitle = title }
         info.headerEvents = headerEvents
         return info
     }

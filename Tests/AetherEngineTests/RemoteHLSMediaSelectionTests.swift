@@ -102,6 +102,8 @@ struct RemoteHLSMediaSelectionTests {
         }
         let tracks = RemoteHLSMediaSelection.subtitleTrackInfos(from: sameLanguage)
         #expect(tracks.map(\.name) == ["CC1", "CC2", "English SDH"])
+        #expect(tracks.map(\.title) == ["CC1", "CC2", "English SDH"])
+        #expect(tracks.allSatisfy { $0.streamID == nil })
     }
 
     @Test("An empty playlist NAME falls back to the display name")
@@ -109,7 +111,9 @@ struct RemoteHLSMediaSelectionTests {
         let blank = RemoteHLSMediaSelection.LegibleOption(
             displayName: "English", extendedLanguageTag: "en",
             isDefault: false, isForced: false, isSDH: false, playlistName: "")
-        #expect(RemoteHLSMediaSelection.subtitleTrackInfos(from: [blank])[0].name == "English")
+        let track = RemoteHLSMediaSelection.subtitleTrackInfos(from: [blank])[0]
+        #expect(track.name == "English")
+        #expect(track.title == nil)
     }
 
     @Test("Empty display name falls back to a numbered label")
@@ -119,6 +123,7 @@ struct RemoteHLSMediaSelectionTests {
         ])
         #expect(tracks[0].name == "Subtitle 1")
         #expect(tracks[1].name == "Subtitle 2")
+        #expect(tracks.allSatisfy { $0.title == nil })
     }
 
     @Test("Ordinal round-trips from a track id")

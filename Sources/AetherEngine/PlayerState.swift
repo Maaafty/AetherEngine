@@ -2313,7 +2313,13 @@ public enum TrueHDAtmosVerdict: Sendable, Equatable {
 public struct TrackInfo: Identifiable, Sendable, Equatable {
     /// FFmpeg AVStream index.
     public let id: Int
+    /// Positive `AVStream.id` (e.g. a Blu-ray or MPEG-TS PID), nil for synthetic or unnumbered tracks.
+    /// Selection still uses `id`, not this container-specific identifier.
+    public let streamID: Int?
     public let name: String
+    /// Title declared by the container, playlist or host. Unlike `name`, this never includes a
+    /// localized language label or a numbered fallback synthesized for display.
+    public var title: String? { sourceTitle }
     /// Lower-case libavcodec name (e.g. "aac", "ac3", "subrip").
     public let codec: String
     public let language: String?
@@ -2380,14 +2386,16 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
     /// AE#1127: the events this track's muxer wrote into the header instead of into blocks.
     var headerEvents: [ASSHeaderEvent] = []
 
-    public init(id: Int, name: String, codec: String, language: String?, channels: Int = 0, bitrate: Int64 = 0, isDefault: Bool, isForced: Bool = false, isHearingImpaired: Bool = false, isCommentary: Bool = false, isVisualImpaired: Bool = false, isAtmos: Bool = false, assHeader: String? = nil, isExternal: Bool = false, isNativelyRenderedSubtitle: Bool = false, sampleRate: Int = 0, bitsPerSample: Int = 0, sampleFormat: String? = nil, channelLayout: String? = nil, profile: String? = nil, isDTSX: Bool = false) {
+    public init(id: Int, streamID: Int? = nil, name: String, title: String? = nil, codec: String, language: String?, channels: Int = 0, bitrate: Int64 = 0, isDefault: Bool, isForced: Bool = false, isHearingImpaired: Bool = false, isCommentary: Bool = false, isVisualImpaired: Bool = false, isAtmos: Bool = false, assHeader: String? = nil, isExternal: Bool = false, isNativelyRenderedSubtitle: Bool = false, sampleRate: Int = 0, bitsPerSample: Int = 0, sampleFormat: String? = nil, channelLayout: String? = nil, profile: String? = nil, isDTSX: Bool = false) {
         self.sampleRate = sampleRate
         self.bitsPerSample = bitsPerSample
         self.sampleFormat = sampleFormat
         self.channelLayout = channelLayout
         self.profile = profile
         self.id = id
+        self.streamID = streamID
         self.name = name
+        self.sourceTitle = title
         self.codec = codec
         self.language = language
         self.channels = channels
@@ -2402,6 +2410,11 @@ public struct TrackInfo: Identifiable, Sendable, Equatable {
         self.assHeader = assHeader
         self.isExternal = isExternal
         self.isNativelyRenderedSubtitle = isNativelyRenderedSubtitle
+    }
+
+    static func declaredTitle(_ value: String?) -> String? {
+        guard let title = value?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else { return nil }
+        return title
     }
 
     /// libavcodec's DTS:X profiles, "DTS-HD MA + DTS:X" and "DTS-HD MA + DTS:X IMAX". `dca` is the

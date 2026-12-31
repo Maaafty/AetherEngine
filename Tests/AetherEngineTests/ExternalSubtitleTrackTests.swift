@@ -39,12 +39,14 @@ struct ExternalSubtitleTrackTests {
     @Test("TrackInfo carries the synthetic id, isExternal, and descriptor metadata")
     func trackInfoFactory() {
         let track = ExternalSubtitleTrack(
-            url: URL(string: "https://s/de.srt")!, name: "German (SDH)", language: "de",
+            url: URL(string: "https://s/de.srt")!, name: " German (SDH)\n", language: "de",
             isHearingImpaired: true)
         let info = track.makeTrackInfo(id: 100_000, fallbackNumber: 1)
         #expect(info.id == 100_000)
         #expect(info.isExternal)
         #expect(info.name == "German (SDH)")
+        #expect(info.title == "German (SDH)")
+        #expect(info.streamID == nil)
         #expect(info.language == "de")
         #expect(info.isHearingImpaired)
         #expect(!info.isForced)
@@ -55,8 +57,14 @@ struct ExternalSubtitleTrackTests {
     func trackInfoNameFallback() {
         let langOnly = ExternalSubtitleTrack(url: URL(string: "https://s/x.srt")!, language: "de")
         // Locale-dependent human name; assert it resolved to SOMETHING non-generic.
-        #expect(langOnly.makeTrackInfo(id: 100_001, fallbackNumber: 2).name != "External 2")
-        let bare = ExternalSubtitleTrack(url: URL(string: "https://s/x.srt")!)
-        #expect(bare.makeTrackInfo(id: 100_002, fallbackNumber: 3).name == "External 3")
+        let localized = langOnly.makeTrackInfo(id: 100_001, fallbackNumber: 2)
+        #expect(localized.name != "External 2")
+        #expect(localized.title == nil)
+        for name: String? in [nil, " \n\t"] {
+            let bare = ExternalSubtitleTrack(url: URL(string: "https://s/x.srt")!, name: name)
+            let info = bare.makeTrackInfo(id: 100_002, fallbackNumber: 3)
+            #expect(info.name == "External 3")
+            #expect(info.title == nil)
+        }
     }
 }
