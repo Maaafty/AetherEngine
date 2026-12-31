@@ -1546,6 +1546,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         heldSourceConnection: Bool = false,
         declaredDurationSeconds: Double? = nil,
         forwardBufferSegments: Int? = nil,
+        forwardBufferLimit: (@Sendable () -> Int?)? = nil,
         vodSegmentDuration: Double? = nil,
         sessionCacheByteBudget: Int? = nil,
         sessionCacheHardLimitBytes: Int? = nil,
@@ -1650,6 +1651,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
         self.companionAudioReader = companionAudioReader
         self.liveSourceAnnouncesDiscontinuities = liveSourceAnnouncesDiscontinuities
         self.requestedForwardBufferSegments = forwardBufferSegments
+        self.forwardBufferLimit = isLiveSession ? nil : forwardBufferLimit
         self.requestedVODCut = isLiveSession ? .standard : VODSegmentCut(requestedSeconds: vodSegmentDuration)
         self.forwardWindowSegments = Self.clampedForwardWindow(forwardBufferSegments)
         self.requestedSessionCacheBudgetBytes = sessionCacheByteBudget.map { max(0, $0) }
@@ -1673,6 +1675,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// whatever the cut. Guarded by `restartLock`.
     private var iFrameWindowSegments = KeyframeStillLadder.iFrameWindowSegments
     private let requestedForwardBufferSegments: Int?
+    private let forwardBufferLimit: (@Sendable () -> Int?)?
 
     /// `LoadOptions.vodSegmentDuration` for this session, resolved once. Live never follows it.
     let requestedVODCut: VODSegmentCut
@@ -4823,6 +4826,7 @@ public final class HLSVideoEngine: @unchecked Sendable {
             packedSideAudioFallbackDurationPts: packedSideAudioFallbackDurationPts,
             packedSideAudioSampleRate: packedSideAudioSampleRate,
             bufferAheadSegments: forwardWindowSegments,
+            bufferAheadLimit: forwardBufferLimit,
             prefetchDiskBudgetBytes: retentionBudgetBytes,
             // AE#222: nil until a pump proved this source cuts its first segment before any audio packet
             // arrives; from then on every producer of the session muxes moov from this frame.

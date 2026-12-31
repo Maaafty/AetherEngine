@@ -1774,6 +1774,7 @@ final class SoftwarePlaybackHost {
         dvrRetention: SoftwareDVRRetentionOptions? = nil,
         liveDVRByteBudget: Int? = nil,
         forwardBufferSegments: Int? = nil,
+        forwardBufferLimit: (@Sendable () -> Int?)? = nil,
         packetCacheStorage: SoftwarePacketCacheStorage = .automatic,
         sessionCacheByteBudget: Int? = nil
     ) async throws {
@@ -2312,6 +2313,9 @@ final class SoftwarePlaybackHost {
             let initialSourceClock = initialClockTime.seconds
             let videoReorderDepth = Self.presentationReorderDepth(codecID: vCodecID)
             let anchorsOnLastKeyframe = snapsSeeksToKeyframes
+            let forwardSecondsLimit: (@Sendable () -> Double?)? = forwardBufferLimit.map { limit in
+                { @Sendable in limit().map { Double(HLSVideoEngine.clampedForwardWindow($0)) * 4 } }
+            }
             // The load waits for this, so it runs at the load's priority. At `.utility` it sat on the
             // utility GCD queue, where the await's priority escalation never reaches a job that
             // BlockingWork already enqueued: on a saturated CPU this step took 11.7 s of an 11.7 s load.
@@ -2325,7 +2329,8 @@ final class SoftwarePlaybackHost {
                     forwardSeconds: Double(segments) * 4,
                     initialSourceClock: initialSourceClock, fifo: fifo,
                     videoReorderDepth: videoReorderDepth, cacheTiming: cacheTiming,
-                    anchorsOnLastKeyframe: anchorsOnLastKeyframe
+                    anchorsOnLastKeyframe: anchorsOnLastKeyframe,
+                    forwardSecondsLimit: forwardSecondsLimit
                 ) { isCurrent in
                     guard let packet = try dem.readPacket(isCurrent: isCurrent) else { return nil }
                     defer { av_packet_unref(packet); av_packet_free_safe(packet) }

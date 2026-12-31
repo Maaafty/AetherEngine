@@ -650,6 +650,10 @@ enum SessionOptionCorrection {
         for (lhs, rhs) in zip(Mirror(reflecting: current).children,
                               Mirror(reflecting: proposed).children) {
             guard let label = lhs.label else { continue }
+            if label == "limitProvider" {
+                if current.limitProvider !== proposed.limitProvider { changed.append(label) }
+                continue
+            }
             if describe(lhs.value) != describe(rhs.value) { changed.append(label) }
         }
         return changed
@@ -685,7 +689,7 @@ enum SessionOptionCorrection {
         "nativeSubtitlePreferredLanguages", "sequentialOrigin", "maxConcurrentSourceRequests", "heldSourceConnection",
         "sharesSourceBytes", "sourceByteStoreMemoryBytes",
         "declaredDurationSeconds", "probesize", "maxAnalyzeDuration", "skipsContainerAttachments", "readsContainerAttachmentsAtOpen", "readsContainerAttachmentsAtFirstFrame", "preferredAudioLanguages",
-        "preferredSubtitleLanguages", "externalSubtitles", "initialSubtitleTrackID", "forwardBufferSegments", "vodSegmentDuration", "vodStartsPromptly", "sessionCacheByteBudget", "sessionCacheHardLimitBytes", "sessionCacheFreeReserveBytes", "softwarePacketCacheStorage", "retainsSessionCacheAfterStop", "progressiveSegmentDelivery", "autoplay",
+        "preferredSubtitleLanguages", "externalSubtitles", "initialSubtitleTrackID", "forwardBufferSegments", "limitProvider", "vodSegmentDuration", "vodStartsPromptly", "sessionCacheByteBudget", "sessionCacheHardLimitBytes", "sessionCacheFreeReserveBytes", "softwarePacketCacheStorage", "retainsSessionCacheAfterStop", "progressiveSegmentDelivery", "autoplay",
         "audioDelaySeconds", "audioShaping", "normalizationGainDB", "teletextPage", "embeddedClosedCaptionPreference", "deinterlaceMode", "deinterlaceFieldRate", "deinterlaceDecomb", "inverseTelecine", "softwarePathHardwareDecode", "preferredDecodePath", "transcodesVideoForAirPlayReceiver",
         "escalatesToSoftwarePath", "sharedOutputRole", "isLiveRejoin", "subtitleSessionCarryover", "hlsPlaylistProvenByBody",
         "inverseTelecineCarryover",

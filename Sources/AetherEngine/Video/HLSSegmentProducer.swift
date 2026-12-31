@@ -1020,6 +1020,32 @@ final class HLSSegmentProducer: @unchecked Sendable {
     /// via `HLSVideoEngine.forwardWindowSegments`. MUST equal the SegmentCache's forwardWindow so the muxer
     /// never writes past the cache's forward edge (a drift is exactly what stalls AVPlayer).
     private let bufferAheadSegments: Int
+    /// A VOD admission ceiling only. The cache retains its full, plan-sized window.
+    private let bufferAheadLimit: (@Sendable () -> Int?)?
+
+    static func effectiveBufferAheadSegments(base: Int, dynamicLimit: Int?) -> Int {
+        guard let dynamicLimit else { return base }
+        // The base already includes the finer VOD plan's scaled ceiling. An explicit count
+        // stays in actual segments, exactly like LoadOptions.forwardBufferSegments.
+        return min(base, max(HLSVideoEngine.clampedForwardWindow(0), dynamicLimit))
+    }
+
+    static func awaitDynamicFetchHighWater(
+        cache: SegmentCache, head: Int, baseBufferAhead: Int, dynamicLimit: (@Sendable () -> Int?)?,
+        highestAdvertised: Int? = nil, timeout: TimeInterval = 1
+    ) -> (released: Bool, target: Int, skipped: Bool) {
+        let target = head - effectiveBufferAheadSegments(base: baseBufferAhead, dynamicLimit: dynamicLimit?())
+        if let highestAdvertised, sequentialParkWouldSelfDeadlock(target: target, highestAdvertised: highestAdvertised) {
+            return (true, target, true)
+        }
+        let released = cache.awaitFetchHighWater(reaching: target, timeout: timeout)
+        // A consumer wake may satisfy the old window just as the host tightens it.
+        if released, let dynamicLimit,
+           head - effectiveBufferAheadSegments(base: baseBufferAhead, dynamicLimit: dynamicLimit()) > target {
+            return (false, target, false)
+        }
+        return (released, target, false)
+    }
 
     /// #207: byte bound for an opt-in whole-source window. The segment ceiling is only a sanity bound,
     /// so the race-ahead parks once it has filled the session retention budget (`PrefetchDiskBudget`).
@@ -1771,6 +1797,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         packedSideAudioFallbackDurationPts: Int64 = 0,
         packedSideAudioSampleRate: Int32 = 0,
         bufferAheadSegments: Int = 10,
+        bufferAheadLimit: (@Sendable () -> Int?)? = nil,
         prefetchDiskBudgetBytes: Int = 0,
         audioMoovPrimeFrame: [UInt8]? = nil,
         audioMoovPrimeKnownUnobtainable: Bool = false,
@@ -1788,6 +1815,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         self.capturesAudioPrimeFrames =
             audio.map { MP4SegmentMuxer.audioNeedsParsedPacketForMoov($0.codecpar.pointee.codec_id) } ?? false
         self.bufferAheadSegments = bufferAheadSegments
+        self.bufferAheadLimit = bufferAheadLimit
         self.prefetchDiskBudgetBytes = prefetchDiskBudgetBytes
         self.demuxer = demuxer
         self.sideAudioDemuxer = sideAudioDemuxer
@@ -2367,17 +2395,19 @@ final class HLSSegmentProducer: @unchecked Sendable {
                 H264SPS.annexBExtradata(sps: sps, pps: pps))
     }
 
-    /// Pump-side backpressure wait. Returns true on release, false when stop was requested.
+    private enum BackpressureRelease { case released, skipped, stopped }
+
+    /// Pump-side backpressure wait. A sequential skip transfers wedge detection to the disk park.
     /// #65 diag: an abnormally long park (no playback progress for > threshold) surfaces the producer-vs-AVPlayer
     /// index tuple once, then every 10 s, so a VOD wedge (cacheTarget frozen below target with no watchdog to break
     /// it) is distinguishable from healthy backpressure (cacheTarget climbing toward target). VOD only; live keeps
     /// its own watchdogs.
-    private func awaitBackpressureRelease(target: Int, head: Int, context: String,
-                                          trickleSequential: Bool = false) -> Bool {
+    private func awaitBackpressureRelease(head: Int, context: String,
+                                          trickleSequential: Bool = false) -> BackpressureRelease {
         // AE#850: a relaxed pump that parks is keeping up.
         if pumpQoSCurrent == QOS_CLASS_UTILITY { pumpRelaxationRate.reset() }
         // Already broken on this session (e.g. a teardown-flush ensureMuxer call): stay broken, don't re-park.
-        if isBackpressureWedgeBroken() { return false }
+        if isBackpressureWedgeBroken() { return .stopped }
         // #240: parked means the forward buffer is full and the link is free. Released here rather
         // than at the call sites so it is balanced whatever the park returns.
         sideReaderLinkGate?.videoFetchEnded()
@@ -2400,7 +2430,24 @@ final class HLSSegmentProducer: @unchecked Sendable {
             initialRenderedPosition: playbackPositionProvider?()
         )
         while !checkShouldStop() {
-            if cache.awaitFetchHighWater(reaching: target, timeout: 1.0) {
+            let step = Self.awaitDynamicFetchHighWater(
+                cache: cache, head: head, baseBufferAhead: bufferAheadSegments,
+                dynamicLimit: bufferAheadLimit, highestAdvertised: trickleSequential ? seqHighestAdvertisedIndex : nil)
+            let target = step.target
+            if step.skipped {
+                if !loggedSequentialParkSkip {
+                    loggedSequentialParkSkip = true
+                    EngineLog.emit(
+                        "[HLSSegmentProducer] #369 backpressure park skipped: "
+                        + "target=\(target) is beyond the advertisable "
+                        + "frontier=\(seqHighestAdvertisedIndex); the frontier only advances "
+                        + "while this pump runs",
+                        category: .session
+                    )
+                }
+                return .skipped
+            }
+            if step.released {
                 retunePumpQoS()
                 if parked >= Self.backpressureWedgeLogThresholdSeconds {
                     EngineLog.emit(
@@ -2410,7 +2457,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                         category: .session
                     )
                 }
-                return true
+                return .released
             }
             guard let parkedSeconds = parkClock.advance(nowNanos: DispatchTime.now().uptimeNanoseconds)
             else { continue }
@@ -2465,7 +2512,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     + "; exiting pump for host re-anchor on AVPlayer position",
                     category: .session
                 )
-                return false
+                return .stopped
             }
             if trickleSequential, let cadence = lastSequentialSegmentDuration,
                Self.sequentialParkTrickleDue(parkedSeconds: parked,
@@ -2483,10 +2530,10 @@ final class HLSSegmentProducer: @unchecked Sendable {
                     )
                 }
                 retunePumpQoS()
-                return true
+                return .released
             }
         }
-        return false
+        return .stopped
     }
 
     /// Live replacement for the advance-path backpressure park (#65). Live production is source-paced,
@@ -2666,8 +2713,7 @@ final class HLSSegmentProducer: @unchecked Sendable {
         // Live never parks on the fetch high-water (see awaitLiveWindowHeadroom); an SSAI
         // versioned-init re-alloc mid-live must not re-enter the park either.
         if initialSegmentIndex != baseIndex, !isLive {
-            let backpressureTarget = initialSegmentIndex - bufferAheadSegments
-            if !awaitBackpressureRelease(target: backpressureTarget, head: initialSegmentIndex, context: "alloc") { return nil }
+            if awaitBackpressureRelease(head: initialSegmentIndex, context: "alloc") == .stopped { return nil }
         }
         if checkShouldStop() { return nil }
 
@@ -2931,33 +2977,15 @@ final class HLSSegmentProducer: @unchecked Sendable {
             // this the forward park never holds a whole-source prefetch (its target sits thousands
             // of segments below the head), so the pump cut the rest of the title again.
             if onSequentialSegmentFinalized == nil, !awaitResidentRunHandover(head: newIdx) { return nil }
-            let backpressureTarget = newIdx - bufferAheadSegments
-            let parkSkipped = onSequentialSegmentFinalized != nil
-                && Self.sequentialParkWouldSelfDeadlock(target: backpressureTarget,
-                                                        highestAdvertised: seqHighestAdvertisedIndex)
-            if parkSkipped {
-                // #369: skip the self-deadlocking park; the disk budget below stays the resource
-                // bound, and normal parking resumes as soon as the frontier catches back up.
-                if !loggedSequentialParkSkip {
-                    loggedSequentialParkSkip = true
-                    EngineLog.emit(
-                        "[HLSSegmentProducer] #369 backpressure park skipped: "
-                        + "target=\(backpressureTarget) is beyond the advertisable "
-                        + "frontier=\(seqHighestAdvertisedIndex); the frontier only advances "
-                        + "while this pump runs",
-                        category: .session
-                    )
-                }
-            } else if !awaitBackpressureRelease(target: backpressureTarget, head: newIdx, context: "advance",
-                                                trickleSequential: onSequentialSegmentFinalized != nil) {
-                return nil
-            }
+            let release = awaitBackpressureRelease(head: newIdx, context: "advance",
+                                                   trickleSequential: onSequentialSegmentFinalized != nil)
+            if release == .stopped { return nil }
             // #369 follow-up: a skipped advance park hands the only remaining hold to the disk park,
             // whose "no wedge breaker needed" rests on the advance park having caught a frozen
             // consumer first. Carry the detector across, or the pump races to the budget and then
             // parks there forever on a consumer that will never move again.
             if !awaitPrefetchDiskBudgetRelease(head: newIdx, context: "advance",
-                                               detectWedge: parkSkipped) { return nil }
+                                               detectWedge: release == .skipped) { return nil }
         }
         if checkShouldStop() { return nil }
 

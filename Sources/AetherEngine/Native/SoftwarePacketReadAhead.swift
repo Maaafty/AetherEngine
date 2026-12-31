@@ -62,6 +62,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
     private let audio: Stream?
     private let byteBudget: Int
     private let forwardSeconds: Double
+    private let forwardSecondsLimit: (@Sendable () -> Double?)?
     /// Live forwarding keeps only reservoir timing, without seek anchors or retained coverage.
     private let forwardOnly: Bool
     /// Producer thread only. See `start()` for why this is a class the producer moves itself.
@@ -168,6 +169,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
          coverageRangeCap: Int = 4096,
          anchorsOnLastKeyframe: Bool = false,
          forwardOnly: Bool = false,
+         forwardSecondsLimit: (@Sendable () -> Double?)? = nil,
          beforeConsumerOperation: (@Sendable () -> Void)? = nil,
          readSource: @escaping @Sendable (@Sendable () -> Bool) throws -> SoftwareStoredPacket?) {
         self.cacheTiming = forwardOnly ? nil : cacheTiming
@@ -177,6 +179,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         self.audio = audio
         self.byteBudget = max(1, byteBudget)
         self.forwardSeconds = max(1, forwardSeconds)
+        self.forwardSecondsLimit = forwardOnly ? nil : forwardSecondsLimit
         self.sourceClock = initialSourceClock
         self.fifo = fifo
         self.videoCoverage = SoftwarePacketCoverage(maximumRangeCount: coverageRangeCap)
@@ -711,15 +714,31 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         // AE#519: a started producer is latency-critical by construction. Nothing is stored for
         // this epoch yet, and both entry reasons, cold start and a seek landing, have the consumer
         // waiting on the first packet it delivers.
-        applyProducerQoS(QOS_CLASS_USER_INITIATED, reservoir: nil, waiting: 0)
+        applyProducerQoS(QOS_CLASS_USER_INITIATED, reservoir: nil, waiting: 0, forwardSeconds: forwardSeconds)
         defer { try? fifo.close() }
         while true {
-            condition.lock()
-            while !closed && !resetPending && (sourceRepositioning || ended || failure != nil || shouldParkLocked()) {
-                producerParked = true
-                condition.wait()
+            // Sample the host outside the condition, once per admission or wake. The same
+            // window drives the park and QoS, never the store's capacity or retained ranges.
+            let window: Double
+            if let limit = forwardSecondsLimit?(), limit.isFinite {
+                window = min(forwardSeconds, max(1, limit))
+            } else {
+                window = forwardSeconds
             }
-            producerParked = false
+            condition.lock()
+            if !closed && !resetPending && (sourceRepositioning || ended || failure != nil || shouldParkLocked(forwardSeconds: window)) {
+                producerParked = true
+                // A relaxed limit can restart a paused session without a consumer broadcast.
+                if window < forwardSeconds, !sourceRepositioning, !ended, failure == nil,
+                   !calibrationPressure, residentBytes < byteBudget {
+                    _ = condition.wait(until: Date(timeIntervalSinceNow: 1))
+                } else {
+                    condition.wait()
+                }
+                producerParked = false
+                condition.unlock()
+                continue
+            }
             if closed { condition.unlock(); return }
             let token = sourceEpoch
             let reset = resetPending
@@ -729,7 +748,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
             // Both a packet boundary and a park wake are cheap and are points where the answer can
             // have changed. A parked producer costs nothing in any class, so nothing is lost by
             // only deciding here.
-            retuneProducerQoS(reservoir: reservoir, waiting: waiting)
+            retuneProducerQoS(reservoir: reservoir, waiting: waiting, forwardSeconds: window)
 
             if reset {
                 operations.lock()
@@ -885,7 +904,7 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         }
     }
 
-    private func shouldParkLocked() -> Bool {
+    private func shouldParkLocked(forwardSeconds: Double) -> Bool {
         // One source record can cross the budget. A consumed active chunk cannot be deleted before
         // cursor rollover, so residency also includes bounded protected chunk slack (not an
         // unbounded batch). Unknown time coverage is never guessed from bitrate.
@@ -966,15 +985,15 @@ final class SoftwarePacketReadAhead: @unchecked Sendable {
         return max(1, forwardSeconds * 0.25)
     }
 
-    private func retuneProducerQoS(reservoir: Double?, waiting: Int) {
+    private func retuneProducerQoS(reservoir: Double?, waiting: Int, forwardSeconds: Double) {
         let relax = Self.producerMayRelax(currentlyRelaxed: producerQoS == QOS_CLASS_UTILITY,
                                           consumersWaiting: waiting, reservoirSeconds: reservoir,
                                           forwardSeconds: forwardSeconds)
         applyProducerQoS(relax ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED,
-                         reservoir: reservoir, waiting: waiting)
+                         reservoir: reservoir, waiting: waiting, forwardSeconds: forwardSeconds)
     }
 
-    private func applyProducerQoS(_ requested: qos_class_t, reservoir: Double?, waiting: Int) {
+    private func applyProducerQoS(_ requested: qos_class_t, reservoir: Double?, waiting: Int, forwardSeconds: Double) {
         guard requested != producerQoS else { return }
         producerQoS = requested
         pthread_set_qos_class_self_np(requested, 0)

@@ -1544,6 +1544,29 @@ public struct LoadOptions: Sendable, Equatable {
     /// remote server directly.
     public var forwardBufferSegments: Int?
 
+    final class LimitProvider: Sendable, Equatable {
+        let read: @Sendable () -> Int?
+        init(_ read: @escaping @Sendable () -> Int?) { self.read = read }
+        static func == (lhs: LimitProvider, rhs: LimitProvider) -> Bool { lhs === rhs }
+    }
+    var limitProvider: LimitProvider? = nil
+
+    /// Runtime producer-only ceiling in segments for new speculative VOD reads. Evaluated at
+    /// producer admission without shrinking the cache or evicting retained segments or packets.
+    /// `nil` (or a closure returning `nil`) leaves `forwardBufferSegments` uncapped; values cap
+    /// only downward and clamp to the engine's safe floor. Compared by provider identity in
+    /// `LoadOptions` equality and session-preserving reloads.
+    public var forwardBufferLimit: (@Sendable () -> Int?)? {
+        get { limitProvider?.read }
+        set {
+            if let newValue {
+                limitProvider = LimitProvider(newValue)
+            } else {
+                limitProvider = nil
+            }
+        }
+    }
+
     /// How long the native loopback cuts a VOD segment, in seconds. nil (the default) keeps 4 s; a value
     /// is clamped to 1...4 (`VODSegmentCut`).
     ///
@@ -1618,6 +1641,7 @@ public struct LoadOptions: Sendable, Equatable {
         copy.boundsResumedHeadFetch = false
         copy.sharesSourceBytes = false
         copy.sourceByteStoreMemoryBytes = nil
+        copy.limitProvider = nil
         return copy
     }
 
@@ -1896,6 +1920,7 @@ public struct LoadOptions: Sendable, Equatable {
         externalSubtitles: [ExternalSubtitleTrack] = [],
         initialSubtitleTrackID: Int? = nil,
         forwardBufferSegments: Int? = nil,
+        forwardBufferLimit: (@Sendable () -> Int?)? = nil,
         vodSegmentDuration: Double? = nil,
         vodStartsPromptly: Bool = false,
         sessionCacheByteBudget: Int? = nil,
@@ -1999,6 +2024,9 @@ public struct LoadOptions: Sendable, Equatable {
         self.externalSubtitles = externalSubtitles
         self.initialSubtitleTrackID = initialSubtitleTrackID
         self.forwardBufferSegments = forwardBufferSegments
+        if let forwardBufferLimit {
+            self.limitProvider = LimitProvider(forwardBufferLimit)
+        }
         self.vodSegmentDuration = vodSegmentDuration.flatMap { $0.isFinite ? $0 : nil }
         self.vodStartsPromptly = vodStartsPromptly
         self.sessionCacheByteBudget = sessionCacheByteBudget
